@@ -61,6 +61,9 @@ INDEXES = {
     "net": ("class/net", "type speed duplex carrier operstate address ifindex iflink uevent"),
     "pci": ("bus/pci/devices", "class vendor device subsystem_vendor subsystem_device current_link_speed current_link_width max_link_speed max_link_width"),
     "usb": ("bus/usb/devices", "idVendor idProduct manufacturer product serial speed version rx_lanes tx_lanes busnum devnum devpath maxchild"),
+    "usb_udc": ("class/udc", "is_otg"),
+    "usb_role": ("class/usb_role", "role"),
+    "usb_gadget": ("bus/gadget/devices", ""),
     "ata_port": ("class/ata_port", "port_no"),
     "ata_link": ("class/ata_link", "sata_spd hw_sata_spd_limit sata_spd_limit"),
     "ata_device": ("class/ata_device", "id class"),
@@ -1472,6 +1475,13 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                  if kind == 'block' else ('driver', 'iommu_group', 'device', 'nvme-subsystem'))
         for link in links:
             record["links"][link] = fs.resolved(attr_base + "/" + link)
+        if kind == 'usb_udc' and value(record['links']['device']):
+            controller_path = value(record['links']['device'])
+            for entry in fs.entries(controller_path):
+                if entry.startswith('supplier:phy:'):
+                    record['links'][entry + '/of_node'] = fs.resolved(controller_path + '/' + entry + '/supplier/of_node')
+        if kind == 'usb_role':
+            record['links']['port_of_node'] = fs.resolved(alias + '/device/of_node')
         if kind == "sas_port":
             native = remove_suffix(path, '/sas_port/' + name)
             for member in fs.entries(native):
@@ -2242,6 +2252,38 @@ def build_topology(capture):
                 parent["pcie"]["port_type"] = fact("upstream_port", sources=node["pcie"]["port_type"]["sources"],
                                                         basis="owns an exported downstream port")
 
+    ancestors = capture['facts'].get('ancestors', {})
+    udc_ports = {}
+    for record in by_kind['usb_udc']:
+        parent_path = record['path'].rsplit('/', 1)[0]
+        controller_path = value(record['links'].get('device', {}), remove_suffix(parent_path, '/udc'))
+        if not controller_path.startswith('devices/') or controller_path.startswith('devices/virtual/'):
+            continue
+        controller_node = nodes.get(paths.get(controller_path))
+        if controller_node is None:
+            info = ancestors.get(controller_path, {})
+            controller_driver = driver({'links': info})
+            name = controller_path.rsplit('/', 1)[-1]
+            controller_node = add('usb_controller', name, controller_path, nearest(controller_path, {'pci'}),
+                                  label=name + (' · ' + value(controller_driver) if value(controller_driver) else ''),
+                                  driver=controller_driver, iommu_group=iommu(info))
+        controller_node.setdefault('udc_observations', []).append(record)
+        otg = attribute(record, 'is_otg')
+        if value(otg) == '1':
+            controller_node['dual_role'] = unavailable('unknown', otg['sources'])
+        for key, item in record['links'].items():
+            if key.startswith('supplier:phy:'):
+                match = re.fullmatch(r'(firmware/devicetree/base/.+)/pads/[^/]+/lanes/(usb2-\d+)', value(item, ''))
+                if match:
+                    port = match[1] + '/ports/' + match[2]
+                    udc_ports.setdefault(port, set()).add(controller_node['id'])
+
+    for record in by_kind['usb_gadget']:
+        path = record['path']
+        parent = nearest(path, {'usb_controller', 'pci'})
+        add('usb_gadget', record['name'], path, parent,
+            driver=driver(record), iommu_group=iommu(record['links']), observations=record)
+
     for record in sorted(by_kind["usb"], key=lambda r: (r["path"].count("/"), natural(r["name"]))):
         attrs = record["attributes"]
         if re.fullmatch(r'\d+-[\d.]+:\d+\.\d+', record['name']):
@@ -2250,13 +2292,37 @@ def build_topology(capture):
                 nodes[owner].setdefault('interfaces', []).append(record)
             continue
         path = record["path"]
-        parent = nearest(path, {"pci", "usb"})
+        parent = nearest(path, {"pci", "usb", "usb_controller"})
         if parent == "system":
             parent = controller(path.rsplit("/", 1)[0], "usb_controller")
         label = " ".join(filter(None, [record["name"], value(attribute(record, 'manufacturer')), value(attribute(record, 'product')) or record.get("id_label")]))
         speed = number(attribute(record, 'speed'))
         rate = aggregate(speed, fact(1), 1e6)
         add("usb", record["name"], path, parent, label, current_rate=rate, max_rate=unavailable(), observations=record)
+
+    for record in by_kind['usb_role']:
+        parent_path = record['path'].rsplit('/', 1)[0]
+        owner = value(record['links'].get('device', {}), remove_suffix(parent_path, '/usb_role'))
+        port = value(record['links'].get('port_of_node', {}))
+        controllers = udc_ports.get(port, set()).copy()
+        direct = nodes.get(paths.get(owner))
+        if direct and (direct['kind'] == 'usb_controller' or 'udc_observations' in direct
+                       or (direct['kind'] == 'pci' and value(attribute(direct['observations'], 'class'), '').startswith('0x0c03'))):
+            controllers.add(direct['id'])
+        for ident in controllers:
+            nodes[ident].setdefault('usb_role_observations', []).append(record)
+    for node in nodes.values():
+        if 'usb_role_observations' not in node:
+            continue
+        roles = [attribute(record, 'role') for record in node['usb_role_observations']]
+        readings = {value(role) for role in roles if role['status'] == 'known'}
+        sources = sorted({source for role in roles for source in role['sources']})
+        if len(readings) == 1:
+            node['dual_role'] = fact(readings.pop(), sources=sources)
+        elif readings or len({role['status'] for role in roles}) > 1:
+            node['dual_role'] = unavailable('unknown', sources)
+        else:
+            node['dual_role'] = unavailable(roles[0]['status'], sources)
 
     bluetooth_controllers = {}
     for record in by_kind['bluetooth_controller']:
@@ -2373,7 +2439,7 @@ def build_topology(capture):
         wlan = is_wlan(record)
         if '/virtual/' in path or (value(attribute(record, 'type')) != '1' and not wlan):
             continue
-        parent = nearest(path, {'pci', 'usb'})
+        parent = nearest(path, {'pci', 'usb', 'usb_gadget'})
         if parent == 'system':
             parent = controller(path.rsplit('/net/', 1)[0], 'network_controller')
         speed = number(attribute(record, 'speed'))
@@ -2686,7 +2752,6 @@ def build_topology(capture):
             label='Additional devices — Unavailable due to permission', availability=copy.deepcopy(error))
 
     # Retain real platform ancestry, excluding administrative directories.
-    ancestors = capture['facts'].get('ancestors', {})
     for node in list(nodes.values()):
         if not node['sysfs_path'].startswith('devices/platform/'):
             continue
@@ -3233,6 +3298,8 @@ def identification_rows(node):
 
     rows = []
     record = node.get('observations', {})
+    if 'dual_role' in node:
+        rows.append('Dual role: ' + text(node['dual_role']))
     if node.get('software') or node['kind'] == 'partition':
         if node['kind'] == 'partition':
             offset, count = block_quantity(record, 'start')
@@ -3922,7 +3989,7 @@ def device_type(node):
         return ('USB storage' if transport == 'USB' else transport + ' device'), 'rectangle', '#7b4797'
     if kind in ("nvme_namespace", "nvme_reference", "flash", "block_device"):
         return {"nvme_namespace": "NVMe namespace", 'nvme_reference': 'NVMe reference', "flash": "Flash", "block_device": "Block"}[kind], "rectangle", "#7b4797"
-    return {"system": "System", "pci_root": "PCI Root", "pci_controller": "PCI host controller", "usb_controller": "USB controller", "mmc_host": "SD/MMC host",
+    return {"system": "System", "pci_root": "PCI Root", "pci_controller": "PCI host controller", "usb_controller": "USB controller", "usb_gadget": "USB gadget", "mmc_host": "SD/MMC host",
             "ata_port": "SATA port", "scsi_host": "SCSI host", "scsi_target": "SCSI target",
             "storage_controller": "Storage controller", 'sas_phy': 'SAS PHY', 'sas_port': 'SAS port',
             'sas_expander': 'SAS expander', 'unavailable_devices': 'Unavailable'}.get(kind, kind.replace('_', ' ').capitalize()), "rounded", "#536b61"

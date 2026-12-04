@@ -462,6 +462,21 @@ details, while their ancestry attaches storage without duplicating a physical
 device. Physical devices remain visible when IDs are unavailable; interface
 observations use kernel interface names in the physical device's details.
 
+Collect USB device controller entries from `class/udc`, USB role switches
+from `class/usb_role`, and gadgets from `bus/gadget/devices`. Use the
+resolved device ancestry to identify the controller and attach independently
+observed gadgets beneath it. Attach network functions beneath their gadget.
+The controller can own host root hubs when their ancestry places them there.
+Use the title `USB controller` and a `Dual role: VALUE` body row when an
+associated role switch or the UDC's `is_otg` attribute establishes dual-role
+support. Show the role switch's observed role or its availability status.
+Associate a role switch through its controller device. For a role switch on
+a Device Tree USB pad controller port, retain the UDC controller's PHY
+supplier firmware-node links and the switch's parent firmware-node link.
+Match the PHY lane to the port with the same identifier within that pad
+controller's firmware node. Ambiguous role readings display `Unknown`.
+Gadget and function associations are logical.
+
 USB `speed` is aggregate Mbit/s. Preserve RX/TX lane counts in details and do
 not multiply speed by them. USB version, hub speed, and PCI controller speed do
 not establish an endpoint maximum.
@@ -602,7 +617,8 @@ directories such as `bonding_masters`; preserve stat failures. Collect
 ancestry, type, carrier, operstate, address, ifindex, uevent, and hardware
 markers, including `phy80211` and `wireless`. Hardware-backed Ethernet and WLAN
 interfaces appear beneath their nearest PCI or USB owner, or beneath a native
-network controller under System. Controller-to-interface associations are
+network controller under System. USB gadget interfaces attach to their gadget.
+Controller-to-interface associations are
 logical. Non-Ethernet hardware types are excluded unless identified as WLAN.
 Keep all raw network records in captures. Display virtual members only when
 they participate in a dependency component connected to a hardware-backed

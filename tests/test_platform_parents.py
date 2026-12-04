@@ -1,4 +1,8 @@
 """Observed native platform devices remain in controller ancestry."""
+import json
+import re
+import subprocess
+import sys
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -7,6 +11,29 @@ from tests.test_core import capture, record
 
 
 class PlatformParentTests(unittest.TestCase):
+    def test_usb_device_controller_and_role_without_network_functions(self):
+        controller = 'devices/platform/soc/usb'
+        port = 'devices/platform/soc/padctl/usb2-0'
+        firmware = 'firmware/devicetree/base/soc/padctl'
+        udc = record('usb_udc', 'udc0', controller + '/udc/udc0', is_otg='0')
+        udc['links'] = {
+            'device': io.fact(controller),
+            'supplier:phy:usb2/of_node': io.fact(firmware + '/pads/usb2/lanes/usb2-0'),
+        }
+        role = record('usb_role', 'switch', port + '/usb_role/switch', role='device')
+        role['links'] = {'device': io.fact(port), 'port_of_node': io.fact(firmware + '/ports/usb2-0')}
+        gadget = record('usb_gadget', 'gadget.0', controller + '/gadget.0')
+        result = subprocess.run([sys.executable, '-B', 'iotree.py', '--replay', '/dev/stdin'],
+                                input=json.dumps(capture([udc, role, gadget])), text=True,
+                                capture_output=True, timeout=15, check=True)
+        payload = re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                            result.stdout, re.S)
+        nodes = {node['sysfs_path']: node for node in json.loads(payload[1])['nodes']}
+        self.assertEqual(nodes[controller]['kind'], 'usb_controller')
+        self.assertEqual(nodes[gadget['path']]['parent'], nodes[controller]['id'])
+        self.assertNotIn(port, nodes)
+        self.assertIn('>Dual role: device</text>', result.stdout)
+
     def test_shared_platform_parent_and_generated_controller_are_drawn(self):
         base = 'devices/platform/ab000000.wrapper'
         child = base + '/generated-host.7.auto'
