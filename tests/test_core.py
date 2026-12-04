@@ -52,7 +52,7 @@ def record(kind, kernel_name, path, **attrs):
 def capture(records=(), root=False, services=()):
     return {"target": "synthetic",
             "mode": "rootful" if root else "rootless", "effective_uid": 0 if root else 1000,
-            "cap_sys_admin": root, "captured_at": "2026-11-24T00:00:00+00:00", "kernel_release": "test",
+            "cap_eff": "00200000" if root else "00000000", "captured_at": "2026-11-24T00:00:00+00:00", "kernel_release": "test",
             "facts": {"records": list(records), "ancestors": {}, "pcie_services": list(services), "errors": []}}
 
 

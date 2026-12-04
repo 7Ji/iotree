@@ -1,4 +1,5 @@
 """Selected device mounts, read-only node access and LVM scan context."""
+import base64
 import errno
 import json
 import os
@@ -59,8 +60,7 @@ class DeviceMountTests(unittest.TestCase):
             video.mkdir(parents=True)
             (video / 'dev').write_text('81:0')
             with patch.object(io, 'discover_mount', side_effect=AssertionError('mount discovery')), \
-                    patch.object(io, 'route_links', return_value={}), \
-                    patch.object(io, 'interface_routes', return_value={}), \
+                    patch.object(io, 'route_links', return_value=[]), \
                     patch.object(io, 'lvm_report', return_value=io.unavailable()) as lvm, \
                     patch.object(io.DeviceQueries, 'video', autospec=True, return_value={}) as query:
                 data = io.collect(str(sysfs), devtmpfs=str(devices))
@@ -77,9 +77,9 @@ class DeviceMountTests(unittest.TestCase):
             root.mkdir()
             (root / 'alias').symlink_to('disk0')
             (root / 'escape').symlink_to(root.parent / 'outside')
-            rows = [dict(pv_name=str(root / name)) for name in ('disk0', 'alias', 'ordinary', 'escape')]
-            rows.append(dict(pv_name=str(root.parent / 'outside')))
-            result = SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'report': [{'pv': rows}]}))
+            rows = [dict(pv_name=str(root / name), pv_uuid='', vg_name='', vg_uuid='', pv_size='0') for name in ('disk0', 'alias', 'ordinary', 'escape')]
+            rows.append(dict(rows[0], pv_name=str(root.parent / 'outside')))
+            result = SimpleNamespace(returncode=0, stderr=b'', stdout=json.dumps({'report': [{'pv': rows}]}).encode())
             original_stat = Path.stat
             inspected = []
 
@@ -98,7 +98,10 @@ class DeviceMountTests(unittest.TestCase):
                     patch.object(Path, 'stat', node_stat):
                 report = io.lvm_report(root)
             self.assertEqual(report['status'], 'known')
-            self.assertEqual([row['dev'] for row in json.loads(report['value'])], ['8:0', '8:0', '', '', ''])
+            self.assertEqual(base64.b64decode(report['value']), result.stdout)
+            observed = [io.value(report['devices'][row['pv_name']]) for row in rows]
+            block = {'st_mode': stat.S_IFBLK, 'st_rdev': os.makedev(8, 0)}
+            self.assertEqual(observed, [block, block, {'st_mode': stat.S_IFREG, 'st_rdev': 0}, None, None])
             self.assertEqual(inspected, [root / 'disk0', root / 'disk0'])
             args, kwargs = run.call_args
             config = args[0][args[0].index('--config') + 1]

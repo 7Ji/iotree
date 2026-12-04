@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import iotree as io
 from tests.test_core import capture, pci, record
+from tests import netlink_attr as attr
 
 
 class WirelessTests(unittest.TestCase):
@@ -87,11 +88,11 @@ class WirelessTests(unittest.TestCase):
                       Address='AA:BB:CC:DD:EE:FF', Name='Radio')
         device = record('bluetooth_device', 'dev_11_22_33_44_55_66',
                         'dbus/org.bluez/org/bluez/hci0/dev_11_22_33_44_55_66',
-                        Address='11:22:33:44:55:66', Name='Speakers', Adapter='/org/bluez/hci0', Connected='true')
+                        Address='11:22:33:44:55:66', Name='Speakers', Adapter='/org/bluez/hci0', Connected=True)
         audio = record('bluetooth_audio', 'fd0', device['path'] + '/sep1/fd0',
                        Device='/' + device['path'].split('dbus/org.bluez/', 1)[1],
-                       UUID='0000110a-0000-1000-8000-00805f9b34fb', Codec='0',
-                       Configuration='[17,21,2,53]', State='idle')
+                       UUID='0000110a-0000-1000-8000-00805f9b34fb', Codec=0,
+                       Configuration=[17,21,2,53], State='idle')
         return owner, usb, ctrl, device, audio
 
     def test_bluetooth_virtual_inputs_and_audio_share_controller_and_inline_details(self):
@@ -139,20 +140,17 @@ class WirelessTests(unittest.TestCase):
         self.assertFalse(any(n['kind'] == 'input_event' for n in view['nodes']))
 
     def test_wireless_and_bluez_capture_validation(self):
-        for key, bad in [('Codec', '256'), ('Volume', '128'), ('Delay', '65536'),
-                         ('Configuration', '[1,300]'), ('State', 'playing'),
+        for key, bad in [('Codec', 256), ('Volume', 128), ('Delay', 65536),
+                         ('Configuration', [1, 300]), ('State', 'playing'),
                          ('Device', '/org/bluez/../device'), ('UUID', 'not-a-uuid')]:
             records = self.bluetooth_records()
             records[-1]['attributes'][key] = io.fact(bad)
             with self.subTest(key=key), self.assertRaises(ValueError):
                 io.validate_capture(capture(records))
-        for key, bad in [('wlan_ssid', '%%%'), ('wlan_iftype', '-1'), ('wlan_bands', '{}'),
-                         ('wlan_bands', '[{"band":0,"iftypes":[2],"he_phy":[256]}]'),
-                         ('wlan_peer', 'not-a-mac'), ('wlan_tx_bitrate', 'nan')]:
-            net = record('net', 'radio0', 'devices/platform/radio/net/radio0', type='1')
-            net['attributes'][key] = io.fact(bad)
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                io.validate_capture(capture([net]))
+        net = record('net', 'radio0', 'devices/platform/radio/net/radio0', type='1')
+        net['wireless_replies'] = {'interface': io.message_fact(['%%%'], 'netlink/nl80211/radio0/interface')}
+        with self.assertRaises(ValueError):
+            io.validate_capture(capture([net]))
 
     def test_netlink_attributes_reject_truncation_and_decode_nested_rates(self):
         packet = struct.pack('HH', 8, 3) + struct.pack('I', 7)
@@ -201,8 +199,8 @@ class WirelessTests(unittest.TestCase):
         self.assertEqual({r['kind'] for r in records},
                          {'pci', 'usb', 'bluetooth_controller', 'bluetooth_device', 'bluetooth_audio'})
         self.assertEqual(len(records), 5)
-        self.assertEqual(records[2]['attributes']['Powered']['value'], 'true')
-        self.assertEqual(records[-1]['attributes']['Configuration']['value'], '[17,21,2,53]')
+        self.assertEqual(records[2]['attributes']['Powered']['value'], True)
+        self.assertEqual(records[-1]['attributes']['Configuration']['value'], [17, 21, 2, 53])
         self.assertIn('/org.bluez.MediaTransport1/Codec', records[-1]['attributes']['Codec']['sources'][0])
         io.validate_capture(capture(records))
 
@@ -247,10 +245,13 @@ class WirelessTests(unittest.TestCase):
         connection.__enter__.return_value = connection
         connection.recvmsg.side_effect = [(p, [], 0, (0, 0)) for p in (family, interface, done, denied)]
         with patch.object(io.socket, 'socket', return_value=connection):
-            result = io.wireless_query(7)
-        self.assertEqual(result['wlan_iftype'], '2')
-        self.assertEqual(base64.b64decode(result['wlan_ssid']), b'Example')
-        self.assertEqual(result['station_error'].errno, errno.EPERM)
+            result = io.wireless_query(7, 'netlink/nl80211/radio0')
+        self.assertEqual(base64.b64decode(result['interface']['value'][0]), interface[16:])
+        self.assertEqual(result['stations']['errno'], errno.EPERM)
+        net = record('net', 'radio0', 'devices/platform/radio/net/radio0', ifindex='7')
+        io.interpret_wireless(net, result)
+        self.assertEqual(io.value(net['attributes']['wlan_iftype']), '2')
+        self.assertEqual(base64.b64decode(io.value(net['attributes']['wlan_ssid'])), b'Example')
         sent = [args[0][0] for args in connection.sendto.call_args_list]
         self.assertEqual([p[16] for p in sent], [3, 5, 1, 17])
         self.assertEqual(struct.unpack_from('=H', sent[-1], 6)[0], 0x301)
@@ -263,7 +264,7 @@ class WirelessTests(unittest.TestCase):
         band = {'band': 1, 'iftypes': [2], 'he_phy': phy, 'he_mcs': mcs}
         record_data = record('net', 'radio0', 'devices/platform/radio/net/radio0',
                              type='1', uevent='DEVTYPE=wlan', wlan_iftype='2')
-        record_data['attributes']['wlan_bands'] = io.fact(json.dumps([band]), sources=['netlink/radio/bands'])
+        record_data['attributes']['wlan_bands'] = io.fact([band], sources=['netlink/radio/bands'])
         record_data['attributes']['wlan_iftype'] = io.fact('2')
         maxima = io.wireless_maximum(record_data)
         self.assertEqual(io.value(maxima['rx']), 1201000000)
@@ -272,11 +273,10 @@ class WirelessTests(unittest.TestCase):
         self.assertEqual(maxima['rx']['nss'], 2)
         self.assertEqual(maxima['rx']['mcs'], 11)
         band['he_mcs'] += [0] * 8  # Full kernel struct; width flags still cap HE80.
-        record_data['attributes']['wlan_bands']['value'] = json.dumps([band])
-        io.validate_capture(capture([record_data]))
+        record_data['attributes']['wlan_bands']['value'] = [band]
         self.assertEqual(io.value(io.wireless_maximum(record_data)['rx']), 1201000000)
         band['iftypes'] = [3]
-        record_data['attributes']['wlan_bands']['value'] = json.dumps([band])
+        record_data['attributes']['wlan_bands']['value'] = [band]
         self.assertEqual(io.wireless_maximum(record_data)['tx']['status'], 'not_exposed')
 
     def test_malformed_radio_capability_does_not_discard_station_observations(self):
@@ -289,17 +289,22 @@ class WirelessTests(unittest.TestCase):
             index = root / 'class/net'
             index.mkdir(parents=True)
             (index / 'radio0').symlink_to(node)
-            query = {'wlan_iftype': '2', 'wlan_peer': '02:11:22:33:44:55',
-                     'wlan_tx_bitrate': '780000000', 'wlan_rx_bitrate': '866700000', 'wlan_bands': '{}'}
+            interface = struct.pack('=I', 0) + attr(3, struct.pack('=I', 7)) + attr(5, struct.pack('=I', 2)) + attr(1, struct.pack('=I', 4))
+            info = attr(8, attr(5, struct.pack('=I', 7800))) + attr(14, attr(5, struct.pack('=I', 8667)))
+            station = bytes(4) + attr(6, bytes.fromhex('021122334455')) + attr(21, info)
+            malformed = bytes(5)
+            query = {key: io.message_fact([base64.b64encode(body).decode('ascii')], 'netlink/nl80211/radio0/' + key)
+                     for key, body in [('interface', interface), ('wiphy', malformed), ('stations', station)]}
             with patch.object(io, 'discover_sysfs_mount', return_value=directory), \
                     patch.object(io, 'wireless_query', return_value=query):
                 data = io.collect()
         net = data['facts']['records'][0]
-        self.assertEqual(net['attributes']['wlan_bands']['status'], 'read_error')
-        self.assertEqual(net['attributes']['wlan_bands']['raw_value'], '{}')
-        self.assertEqual(net['attributes']['wlan_rx_bitrate']['value'], '866700000')
+        self.assertEqual(net['wireless_replies'], query)
+        self.assertNotIn('wlan_bands', net['attributes'])
         io.validate_capture(data)
         view = io.build_topology(data)
+        wlan = next(n for n in view['nodes'] if n['kind'] == 'network_interface')
+        self.assertEqual(wlan['observations']['attributes']['wlan_bands']['status'], 'read_error')
         edge = next(e for e in view['edges'] if e['kind'] == 'physical')
         self.assertEqual(io.value(edge['tx_rate']), 780000000)
         self.assertEqual(io.value(edge['rx_rate']), 866700000)
@@ -308,8 +313,8 @@ class WirelessTests(unittest.TestCase):
         phy = [12, 64] + [0] * 9  # 80 and 160 MHz
         mcs = list(struct.pack('<HHHH', 0xfffa, 0xffff, 0xfffa, 0xffff))
         net = record('net', 'radio0', 'devices/platform/radio/net/radio0', type='1', uevent='DEVTYPE=wlan')
-        net['attributes']['wlan_bands'] = io.fact(json.dumps([
-            {'band': 1, 'iftypes': [2], 'he_phy': phy, 'he_mcs': mcs}]))
+        net['attributes']['wlan_bands'] = io.fact([
+            {'band': 1, 'iftypes': [2], 'he_phy': phy, 'he_mcs': mcs}])
         net['attributes']['wlan_iftype'] = io.fact('2')
         maxima = io.wireless_maximum(net)
         self.assertEqual(io.value(maxima['rx']), 2402000000)

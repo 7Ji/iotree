@@ -1,4 +1,5 @@
 """Kernel TUN/TAP identity and veth namespace peers."""
+import base64
 import errno
 import json
 from pathlib import Path
@@ -13,13 +14,35 @@ from unittest.mock import MagicMock, patch
 import iotree as io
 from tests.test_core import capture
 from tests.test_dependencies import network_capture, observed, link
-from tests.test_routes import attr
+from tests import netlink_attr as attr
 
 
 def veth(name='vb0', index='6', peer='2', namespace='nsid 0'):
     return observed('net', name, 'devices/virtual/net/' + name, net_kind='veth',
                     ifindex=index, iflink=peer, peer_netnsid='0', peer_namespace=namespace,
                     operstate='up', address='02:00:00:00:00:01')
+
+
+def link_replies(records, namespace=None):
+    bodies = []
+    for record in records:
+        vals = {key: io.value(item) for key, item in record['attributes'].items()}
+        body = struct.pack('=BBHiII', 0, 0, 1, int(vals['ifindex']), 0, 0)
+        body += attr(3, record['name'].encode() + bytes(1))
+        body += attr(5, struct.pack('=I', int(vals['iflink'])))
+        body += attr(18, attr(1, b'veth\0'))
+        body += attr(16, bytes([6 if vals.get('operstate') == 'up' else 2]))
+        if 'address' in vals:
+            body += attr(1, bytes.fromhex(vals['address'].replace(':', '')))
+        if namespace is not None:
+            body += attr(37, struct.pack('=i', namespace))
+        bodies.append(base64.b64encode(body).decode('ascii'))
+    return io.message_fact(bodies, 'netlink/route/links')
+
+
+def name_reply(namespace):
+    return io.message_fact([base64.b64encode(bytes(4) + attr(1, struct.pack('=i', namespace))).decode('ascii')],
+                           'netlink/route/namespace-names/blue')
 
 
 class PeerTests(unittest.TestCase):
@@ -37,7 +60,7 @@ class PeerTests(unittest.TestCase):
             data = io.collect(directory)
         record = data['facts']['records'][0]
         self.assertEqual(io.value(record['attributes']['tun_flags']), '0x5002')
-        self.assertEqual(io.value(record['attributes']['net_kind']), 'tun')
+        self.assertNotIn('net_kind', record['attributes'])
         info = attr(1, b'tun\0') + attr(2, attr(3, b'\x02'))
         body = struct.pack('=BBHiII', 0, 0, 1, 7, 0, 0) + attr(3, b'vnet0\0') + attr(18, info)
         connection = MagicMock()
@@ -46,7 +69,7 @@ class PeerTests(unittest.TestCase):
                                        struct.pack('=IHHII', 16, 3, 2, 1, 0)]
         with patch.object(io.socket, 'socket', return_value=connection):
             result = io.route_links(0)
-        self.assertEqual(result['vnet0']['tun_type'], '2')
+        self.assertEqual(io.link_data(io.message_fact(result, 'netlink/route/links'))['vnet0']['tun_type'], '2')
         self.assertEqual(connection.send.call_args[0][0][-8:], struct.pack('=HHi', 8, 46, 0))
 
     def test_named_namespace_id_lookup_uses_existing_handle(self):
@@ -59,26 +82,31 @@ class PeerTests(unittest.TestCase):
             path.write_bytes(b'')
             errors = []
             with patch.object(io.socket, 'socket', return_value=connection):
-                self.assertEqual(io.namespace_names(errors, directory), {3: ['blue']})
+                self.assertEqual(io.namespace_names(errors, directory), {'blue': name_reply(3)})
             self.assertEqual(errors, [])
         self.assertEqual(struct.unpack_from('=H', connection.send.call_args[0][0], 4)[0], 90)
 
     def test_namespace_dump_is_shared_and_failure_keeps_unknown_peer_fields(self):
         records = [veth(), veth('vb1', '8', '7')]
-        peers = {'host0': dict(net_kind='veth', ifindex='2', iflink='6', operstate='up', address='02:00:00:00:00:02'),
-                 'host1': dict(net_kind='veth', ifindex='7', iflink='8', operstate='down', address='02:00:00:00:00:03')}
+        peers = [veth('host0', '2', '6'), veth('host1', '7', '8')]
+        peers[0]['attributes']['address'] = io.fact('02:00:00:00:00:02')
+        peers[1]['attributes']['operstate'] = io.fact('down')
+        links = link_replies(records, namespace=0)
         errors = []
-        with patch.object(io, 'namespace_names', return_value={0: ['blue']}), patch.object(io, 'route_links', return_value=peers) as query:
-            io.collect_veth_peers(records, errors)
+        with patch.object(io, 'namespace_names', return_value={'blue': name_reply(0)}), \
+                patch.object(io, 'route_links', return_value=link_replies(peers)['value']) as query:
+            dumps, names = io.collect_veth_peers(links, errors)
+        io.interpret_links(records, {'link_dump': links, 'peer_dumps': dumps, 'namespace_replies': names})
         query.assert_called_once_with(0)
         self.assertEqual(errors, [])
         self.assertEqual(io.value(records[0]['attributes']['peer_name']), 'host0')
         self.assertEqual(io.value(records[1]['attributes']['peer_state']), 'down')
         self.assertEqual(io.value(records[0]['attributes']['peer_namespace']), 'blue (nsid 0)')
         records = [veth(), veth('vb1', '8', '7')]
-        errors = []
-        with patch.object(io, 'namespace_names', return_value={}), patch.object(io, 'route_links', side_effect=PermissionError(errno.EACCES, 'denied')) as query:
-            io.collect_veth_peers(records, errors)
+        with patch.object(io, 'namespace_names', return_value={}), \
+                patch.object(io, 'route_links', side_effect=PermissionError(errno.EACCES, 'denied')):
+            dumps, names = io.collect_veth_peers(links, errors)
+        io.interpret_links(records, {'link_dump': links, 'peer_dumps': dumps, 'namespace_replies': names})
         self.assertEqual(len(errors), 1)
         for record in records:
             self.assertEqual(record['attributes']['peer_name']['status'], 'permission_denied')
@@ -92,8 +120,8 @@ class PeerTests(unittest.TestCase):
             record['attributes'].pop('peer_netnsid')
             link(record, 'master', bridge)
         with patch.object(io, 'route_links', side_effect=AssertionError('namespace query')):
-            io.collect_veth_peers(pair, [])
-        self.assertEqual(io.value(pair[0]['attributes']['peer_name']), 'end2')
+            io.collect_veth_peers(link_replies(pair), [])
+        data['facts']['link_dump'] = link_replies(pair)
         data['facts']['records'].extend(pair)
         view = io.build_topology(data)
         self.assertFalse(any(n['kind'] == 'network_peer' for n in view['nodes']))
@@ -117,9 +145,12 @@ class PeerTests(unittest.TestCase):
         host_node = next(n for n in view['nodes'] if n['name'] == host['name'])
         self.assertEqual(io.identification_rows(host_node), [
             'State: up', 'MAC: 02:00:00:00:00:01', 'Peer: Unknown'])
-        for key, value in [('peer_name', 'host0'), ('peer_namespace', 'blue (nsid 0)'),
-                           ('peer_state', 'down'), ('peer_address', '02:00:00:00:00:02')]:
-            host['attributes'][key] = io.fact(value)
+        peer = veth('host0', '2', '6')
+        peer['attributes']['operstate'] = io.fact('down')
+        peer['attributes']['address'] = io.fact('02:00:00:00:00:02')
+        data['facts']['link_dump'] = link_replies([host], namespace=0)
+        data['facts']['peer_dumps'] = {'0': link_replies([peer])}
+        data['facts']['namespace_replies'] = {'blue': name_reply(0)}
         view = io.build_topology(data)
         host_node = next(n for n in view['nodes'] if n['name'] == host['name'])
         self.assertEqual(io.identification_rows(host_node), [

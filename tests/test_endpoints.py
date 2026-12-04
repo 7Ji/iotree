@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import iotree as io
-from tests.test_peers import veth
+from tests.test_peers import link_replies, name_reply, veth
 from tests.test_core import record
 
 
@@ -46,9 +46,11 @@ class EndpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(io.namespace_names(errors, str(Path(directory) / 'missing')), {})
             self.assertEqual(errors, [])
-            with patch.object(io, 'namespace_names', return_value={0: ['blue']}) as names, \
-                    patch.object(io, 'route_links', return_value={}):
+            with patch.object(io, 'namespace_names', return_value={'blue': name_reply(0)}) as names, \
+                    patch.object(io, 'route_links', return_value=[]):
                 records = [veth()]
-                io.collect_veth_peers(records, errors, directory)
+                links = link_replies(records, namespace=0)
+                dumps, replies = io.collect_veth_peers(links, errors, directory)
+            io.interpret_links(records, {'link_dump': links, 'peer_dumps': dumps, 'namespace_replies': replies})
             names.assert_called_once_with(errors, directory)
             self.assertEqual(io.value(records[0]['attributes']['peer_namespace']), 'blue (nsid 0)')

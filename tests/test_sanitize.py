@@ -2,18 +2,16 @@
 import base64
 import copy
 from io import StringIO
-import ipaddress
 import json
 from pathlib import Path
 import re
-import socket
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import iotree as io
 from tests.test_core import capture, pci, record
-from tests.test_routes import route
+from tests.test_dependencies import lvm_fact
 
 
 def attrs(data, name):
@@ -30,7 +28,7 @@ class SanitizeTests(unittest.TestCase):
                        name='Named input', uniq='PRIVATE-ALPHA', phys='usb-1-2/PRIVATE-ALPHA/input0',
                        **{'id/bustype': '0003'})
         net = record('net', 'eth0', owner['path'] + '/net/eth0', type='1',
-                     address='00:00:00:00:00:00', peer_address='ff:ff:ff:ff:ff:ff')
+                     address='ff:ff:ff:ff:ff:ff')
         data = capture([owner, usb, other, event, net])
         data['collection_account'] = 'named-account'
         original = copy.deepcopy(data)
@@ -63,9 +61,9 @@ class SanitizeTests(unittest.TestCase):
                             Address='A0:B1:C2:D3:E4:F5', Name='Named radio')
         path = '/org/bluez/hci0/dev_12_34_56_78_9A_BC'
         device = record('bluetooth_device', path.rsplit('/', 1)[1], 'dbus/org.bluez' + path,
-                        Address='12:34:56:78:9A:BC', Name='Named speakers', Adapter='/org/bluez/hci0', Connected='true')
+                        Address='12:34:56:78:9A:BC', Name='Named speakers', Adapter='/org/bluez/hci0', Connected=True)
         audio = record('bluetooth_audio', 'fd0', 'dbus/org.bluez' + path + '/sep1/fd0',
-                       Device=path, UUID='0000110a-0000-1000-8000-00805f9b34fb', Codec='0')
+                       Device=path, UUID='0000110a-0000-1000-8000-00805f9b34fb', Codec=0)
         event = record('input_event', 'event0', 'devices/virtual/input/input0/event0',
                        name='Named remote', uniq='12:34:56:78:9a:bc', phys='a0:b1:c2:d3:e4:f5/input0',
                        **{'id/bustype': '0005'})
@@ -125,8 +123,8 @@ class SanitizeTests(unittest.TestCase):
                     **{'dm/name': 'named--pool-named--lv', 'dm/uuid': 'LVM-' + vg + 'b' * 32})
         lv['links']['slave:nvme0n1'] = io.fact(disk['path'])
         data['facts']['records'].append(lv)
-        data['facts']['lvm'] = io.fact(json.dumps([dict(pv_name='/dev/nvme0n1', pv_uuid='c' * 32,
-            vg_name='named-pool', vg_uuid=dashed, pv_size='524288', dev='259:0')]))
+        data['facts']['lvm'] = lvm_fact([dict(pv_name='/dev/nvme0n1', pv_uuid='c' * 32,
+            vg_name='named-pool', vg_uuid=dashed, pv_size='524288', dev='259:0')])
         disk['attributes']['dev'] = io.fact('259:0')
         cleaned = io.sanitize_capture(data)
         uuids = [io.value(attrs(cleaned, 'nvme{}n1'.format(i))['uuid']).lower() for i in (0, 1)]
@@ -134,7 +132,7 @@ class SanitizeTests(unittest.TestCase):
         self.assertRegex(uuids[0], io.BLUETOOTH_UUID)
         self.assertEqual(uuids[0].replace('-', ''), io.value(attrs(cleaned, 'nvme0n1')['nguid']))
         self.assertRegex(io.value(attrs(cleaned, 'nvme0n1')['eui']), r'^[0-9a-f]{16}$')
-        new_vg = json.loads(cleaned['facts']['lvm']['value'])[0]['vg_uuid'].replace('-', '')
+        new_vg = io.lvm_rows(cleaned['facts']['lvm'])[0]['vg_uuid'].replace('-', '')
         self.assertEqual(io.value(attrs(cleaned, 'dm-0')['dm/uuid'])[4:36], new_vg)
         view = io.build_topology(cleaned)
         self.assertEqual(sum(n['kind'] == 'nvme_namespace' for n in view['nodes']), 1)
@@ -202,33 +200,6 @@ class SanitizeTests(unittest.TestCase):
         self.assertRegex(io.value(attrs(cleaned, 'dm-0')['dm/uuid']), r'^sanitized-dm-\d+$')
         self.assertNotIn(cache_id, json.dumps(cleaned))
         self.assertNotIn('private-id', json.dumps(cleaned))
-        io.sanitize_capture(cleaned)
-
-    def test_route_addresses_keep_families_prefixes_subnets_and_equality(self):
-        routes = [route(destination='172.23.4.0', prefix=24, source='172.23.4.9', gateway='172.23.4.1'),
-                  route(gateway='172.23.4.1'),
-                  route(destination='10.45.0.0', prefix=16, source='10.45.6.7'),
-                  route(family=socket.AF_INET6, destination='fd12:3456:789a::', prefix=64,
-                        source='fd12:3456:789a::9', gateway='fd12:3456:789a::1')]
-        routes[0]['from'] = '172.23.0.0/16'
-        net = record('net', 'eth0', 'devices/platform/net/net/eth0', type='1', routes=json.dumps(routes))
-        cleaned = io.sanitize_capture(capture([net]))
-        new = json.loads(io.value(attrs(cleaned, 'eth0')['routes']))
-        self.assertEqual(new[1]['destination'], 'default')
-        self.assertEqual(new[0]['gateway'], new[1]['gateway'])
-        for old, row in zip(routes, new):
-            for key in ('destination', 'source', 'gateway', 'from'):
-                if not old[key] or old[key] == 'default':
-                    self.assertEqual(old[key], row[key])
-                    continue
-                self.assertNotEqual(old[key], row[key])
-                parsed = ipaddress.ip_network(row[key]) if '/' in row[key] else ipaddress.ip_address(row[key])
-                self.assertEqual(parsed.version, old['family'])
-                if '/' in old[key]:
-                    self.assertEqual(parsed.prefixlen, ipaddress.ip_network(old[key]).prefixlen)
-            if row['destination'] != 'default':
-                self.assertIn(ipaddress.ip_address(row['source']), ipaddress.ip_network(row['destination']))
-        self.assertTrue(ipaddress.ip_network(new[0]['destination']).subnet_of(ipaddress.ip_network(new[0]['from'])))
         io.sanitize_capture(cleaned)
 
     def test_live_and_replay_cli_use_the_shared_filter_for_json_and_html(self):

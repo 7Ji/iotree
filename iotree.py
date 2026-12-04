@@ -10,7 +10,6 @@ import ctypes
 import fcntl
 import errno
 import html
-import ipaddress
 import json
 import logging
 import math
@@ -79,6 +78,9 @@ INDEXES = {
     "sas_expander": ("class/sas_expander", "sas_address vendor_id product_id product_rev"),
 }
 
+NETWORK_SYSFS_EXTRA = {'bond_mode': 'bonding/mode', 'bridge_vlan_filtering': 'bridge/vlan_filtering'}
+NETWORK_SYSFS_FIELDS = set(INDEXES['net'][1].split()) | NETWORK_SYSFS_EXTRA.keys() | {'tun_flags'}
+
 
 def fact(value=None, status="known", sources=(), **extra):
     result = {"status": status, "sources": list(sources), **extra}
@@ -92,7 +94,14 @@ def unavailable(status="not_exposed", sources=(), **extra):
 
 
 def value(item, default=None):
-    return item.get("value", default) if item.get("status") == "known" else default
+    if item.get('status') != 'known':
+        return default
+    raw = item.get('value', default)
+    if item.get('encoding') == 'utf-8':
+        return raw.strip()
+    if item.get('encoding') == 'base64' and item.get('operation') == 'read_text':
+        return base64.b64decode(raw).decode('utf-8', errors='replace').strip()
+    return raw
 
 
 def remove_prefix(text, prefix):
@@ -185,11 +194,15 @@ class Sysfs:
             with target.open("rb") as stream:
                 reported = os.fstat(stream.fileno()).st_size
                 data = stream.read(4096 if binary else 65536)
-            result = fact(base64.b64encode(data).decode() if binary
-                          else data.decode("utf-8", errors="replace").strip(),
-                          sources=[relative], bytes_read=len(data), reported_size=reported)
+            metadata = dict(sources=[relative], bytes_read=len(data), reported_size=reported)
             if binary:
-                result["encoding"] = "base64"
+                result = fact(base64.b64encode(data).decode('ascii'), encoding='base64', **metadata)
+            else:
+                try:
+                    result = fact(data.decode('utf-8'), encoding='utf-8', **metadata)
+                except UnicodeDecodeError:
+                    result = fact(base64.b64encode(data).decode('ascii'), encoding='base64',
+                                  operation='read_text', **metadata)
         except OSError as exc:
             result = error_fact(exc, relative)
             if result["status"] not in ("not_exposed",):
@@ -474,8 +487,7 @@ def collect_bluetooth(records, errors, system_bus=None):
                 item = properties[key]
                 if type(item) is not expected:
                     raise ValueError('Invalid BlueZ property type: ' + key)
-                raw = item if expected is str else json.dumps(item, separators=(',', ':'))
-                record['attributes'][key] = fact(raw, sources=[prop_source])
+                record['attributes'][key] = fact(item, sources=[prop_source])
             validate_radio_record(record)
             additions.append(record)
         for record in additions:
@@ -494,36 +506,41 @@ def collect_bluetooth(records, errors, system_bus=None):
             errors.append(result)
 
 
-def netlink_attribute_items(data):
-    result, offset = [], 0
-    while offset < len(data):
-        if len(data) - offset < 4:
-            raise ValueError('Truncated netlink attribute header')
-        length, kind = struct.unpack_from('=HH', data, offset)
-        if length < 4 or offset + length > len(data):
-            raise ValueError('Invalid netlink attribute length')
-        result.append((kind & 0x3fff, data[offset + 4:offset + length]))
-        offset += (length + 3) & ~3
+def netlink_attribute_items(data, order='='):
+    result = []
+    for kind, start, end in netlink_attribute_offsets(data, 0, len(data), order):
+        result.append((kind, data[start:end]))
     return result
 
 
-def netlink_attributes(data):
-    return dict(netlink_attribute_items(data))
+def netlink_attribute_offsets(data, offset, end, order):
+    while offset < end:
+        if end - offset < 4:
+            raise ValueError('Truncated netlink attribute header')
+        length, kind = struct.unpack_from(order + 'HH', data, offset)
+        if length < 4 or offset + length > end:
+            raise ValueError('Invalid netlink attribute length')
+        yield kind & 0x3fff, offset + 4, offset + length
+        offset += (length + 3) & ~3
 
 
-def wireless_bands(packets, wiphy):
+def netlink_attributes(data, order='='):
+    return dict(netlink_attribute_items(data, order))
+
+
+def wireless_bands(packets, wiphy, order='='):
     """Retain only the selected radio's per-interface-type HE capability bytes."""
     entries = {}
     for packet in packets:
         if wiphy is None or packet.get(1) != wiphy:
             continue
-        for band, raw in netlink_attribute_items(packet.get(22, b'')):
-            for attr, payload in netlink_attribute_items(raw):
+        for band, raw in netlink_attribute_items(packet.get(22, b''), order):
+            for attr, payload in netlink_attribute_items(raw, order):
                 if attr != 9:  # NL80211_BAND_ATTR_IFTYPE_DATA
                     continue
-                for _, data in netlink_attribute_items(payload):
-                    attrs = netlink_attributes(data)
-                    iftypes = sorted(netlink_attributes(attrs.get(1, b'')))
+                for _, data in netlink_attribute_items(payload, order):
+                    attrs = netlink_attributes(data, order)
+                    iftypes = sorted(netlink_attributes(attrs.get(1, b''), order))
                     entry = entries.setdefault((band, tuple(iftypes)), {'band': band, 'iftypes': iftypes})
                     for key, index in (('he_phy', 3), ('he_mcs', 4)):
                         if index in attrs:
@@ -533,18 +550,28 @@ def wireless_bands(packets, wiphy):
                             entry[key] = raw_bytes
                     if any(index in attrs for index in (8, 9, 10, 12, 13)):
                         entry['later_phy'] = True
-    return [entries[key] for key in sorted(entries)]
+    bands = [entries[key] for key in sorted(entries)]
+    for band in bands:
+        phy, mcs = band.get('he_phy'), band.get('he_mcs')
+        if (phy is not None and len(phy) != 11
+                or mcs is not None and len(mcs) not in (4, 8, 12)):
+            raise ValueError('Invalid WLAN HE capability length')
+        if phy is not None and mcs is not None:
+            required = 4 + 4 * (bool(phy[0] & 8) + bool(phy[0] & 16))
+            if len(mcs) < required:
+                raise ValueError('WLAN HE MCS maps disagree with channel widths')
+    return bands
 
 
-def wireless_bitrate(attrs):
+def wireless_bitrate(attrs, order='='):
     if 5 in attrs:
-        return struct.unpack('=I', attrs[5])[0] * 100000
+        return struct.unpack(order + 'I', attrs[5])[0] * 100000
     if 1 in attrs:
-        return struct.unpack('=H', attrs[1])[0] * 100000
+        return struct.unpack(order + 'H', attrs[1])[0] * 100000
     return None
 
 
-def wireless_query(ifindex):
+def wireless_query(ifindex, source):
     """Query one existing interface and its station table; never request a scan."""
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16) as connection:
         deadline = time.monotonic() + 2
@@ -597,47 +624,85 @@ def wireless_query(ifindex):
                         return result
                     if msg_type != family or len(content) < 4:
                         raise ValueError('Unexpected nl80211 reply')
-                    result.append(netlink_attributes(content[4:]))
+                    result.append(content)
                     if not dump:
                         return result
             raise ValueError('Too many nl80211 reply messages')
 
         families = request(16, 3, 2, b'nl80211\0')
-        family = struct.unpack('=H', families[0][1])[0]
-        interface = request(family, 5, 3, struct.pack('=I', ifindex))[0]
+        family = struct.unpack('=H', netlink_attributes(families[0][4:])[1])[0]
+        result = {'family': message_fact([base64.b64encode(body).decode('ascii') for body in families],
+                                         source + '/family')}
+
+        def observe(key, command, **options):
+            query_source = source + '/' + key
+            try:
+                bodies = request(family, command, 3, struct.pack('=I', ifindex), **options)
+                result[key] = message_fact([base64.b64encode(body).decode('ascii') for body in bodies],
+                                           query_source)
+                return bodies
+            except (OSError, ValueError, struct.error) as exc:
+                result[key] = query_failure(exc, query_source)
+                return []
+
+        interfaces = observe('interface', 5)
+        if not interfaces:
+            return result
+        interface = netlink_attributes(interfaces[0][4:])
         if 3 not in interface or struct.unpack('=I', interface[3])[0] != ifindex:
-            raise ValueError('nl80211 interface identity mismatch')
-        result = {}
-        for key, attr in (('wlan_iftype', 5), ('wlan_frequency', 38)):
-            if attr in interface:
-                result[key] = str(struct.unpack('=I', interface[attr])[0])
-        if 52 in interface:
-            result['wlan_ssid'] = base64.b64encode(interface[52]).decode()
-        try:
-            packets = request(family, 1, 3, struct.pack('=I', ifindex), dump=True,
-                              extra=struct.pack('=HH', 4, 174))  # SPLIT_WIPHY_DUMP
-            result['wlan_bands'] = json.dumps(wireless_bands(packets, interface.get(1)), separators=(',', ':'))
-        except (OSError, ValueError, struct.error) as exc:
-            result['capability_error'] = exc
-        # A peer of an AP/mesh interface is not the host's access point.
-        if result.get('wlan_iftype') != '2':
             return result
-        try:
-            stations = request(family, 17, 3, struct.pack('=I', ifindex), dump=True)
-        except OSError as exc:
-            result['station_error'] = exc
-            return result
-        if len(stations) == 1:
-            station = stations[0]
-            if 6 in station and len(station[6]) == 6:
-                result['wlan_peer'] = ':'.join('{:02x}'.format(byte) for byte in station[6])
-            info = netlink_attributes(station.get(21, b''))
-            for key, attr in (('wlan_tx_bitrate', 8), ('wlan_rx_bitrate', 14)):
-                if attr in info:
-                    bitrate = wireless_bitrate(netlink_attributes(info[attr]))
-                    if bitrate is not None:
-                        result[key] = str(bitrate)
+        observe('wiphy', 1, dump=True, extra=struct.pack('=HH', 4, 174))  # SPLIT_WIPHY_DUMP
+        if interface.get(5) == struct.pack('=I', 2):
+            observe('stations', 17, dump=True)
         return result
+
+
+def interpret_wireless(record, replies):
+    scopes = {
+        'interface': ('wlan_iftype', 'wlan_frequency', 'wlan_ssid'),
+        'wiphy': ('wlan_bands',),
+        'stations': ('wlan_peer', 'wlan_tx_bitrate', 'wlan_rx_bitrate'),
+    }
+    interface = {}
+    attrs = record['attributes']
+    for scope, fields in scopes.items():
+        item = replies.get(scope, replies.get('failure', unavailable()))
+        for key in fields:
+            attrs[key] = (copy.deepcopy(item) if item['status'] != 'known'
+                          else unavailable(sources=item['sources']))
+        if item['status'] != 'known':
+            continue
+        try:
+            packets = [(netlink_attributes(body[4:], order), order) for body, order in message_bodies(item)]
+            data = {}
+            if scope == 'interface' and packets:
+                candidate, order = packets[0]
+                if str(struct.unpack(order + 'I', candidate[3])[0]) != value(attribute(record, 'ifindex')):
+                    raise ValueError('nl80211 interface identity mismatch')
+                interface = candidate
+                for key, ident in (('wlan_iftype', 5), ('wlan_frequency', 38)):
+                    if ident in interface and len(interface[ident]) == 4:
+                        data[key] = str(struct.unpack(order + 'I', interface[ident])[0])
+                if 52 in interface and len(interface[52]) <= 32:
+                    data['wlan_ssid'] = base64.b64encode(interface[52]).decode('ascii')
+            elif scope == 'wiphy' and interface:
+                order = packets[0][1] if packets else '='
+                data['wlan_bands'] = wireless_bands([packet for packet, _ in packets], interface.get(1), order)
+            elif scope == 'stations' and len(packets) == 1:
+                station, order = packets[0]
+                if 6 in station and len(station[6]) == 6:
+                    data['wlan_peer'] = ':'.join(format(byte, '02x') for byte in station[6])
+                info = netlink_attributes(station.get(21, b''), order)
+                for key, ident in (('wlan_tx_bitrate', 8), ('wlan_rx_bitrate', 14)):
+                    if ident in info:
+                        bitrate = wireless_bitrate(netlink_attributes(info[ident], order), order)
+                        if bitrate is not None:
+                            data[key] = str(bitrate)
+            for key, raw in data.items():
+                attrs[key] = fact(raw, sources=item['sources'])
+        except (ValueError, KeyError, struct.error) as exc:
+            for key in fields:
+                attrs[key] = unavailable('read_error', item['sources'], error=str(exc))
 
 
 def is_wlan(record):
@@ -645,7 +710,6 @@ def is_wlan(record):
             or any(value(record.get('links', {}).get(key, {})) is not None for key in ('phy80211', 'wireless')))
 
 
-WLAN_FIELDS = ('wlan_iftype', 'wlan_frequency', 'wlan_ssid', 'wlan_peer', 'wlan_tx_bitrate', 'wlan_rx_bitrate', 'wlan_bands')
 MAC_ADDRESS = re.compile(r'^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$')
 BLUETOOTH_UUID = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
@@ -659,8 +723,8 @@ def validate_radio_record(record):
         text = item.get('value')
         if record['kind'] in BLUEZ_PROPERTIES and key in BLUEZ_PROPERTIES[record['kind']]:
             expected = BLUEZ_PROPERTIES[record['kind']][key]
-            if expected is bool and text not in ('true', 'false'):
-                raise ValueError('Invalid Bluetooth boolean')
+            if type(text) is not expected:
+                raise ValueError('Invalid Bluetooth property type')
             if key in ('Adapter', 'Device') and not re.fullmatch(r'/org/bluez/hci\d+(?:/[A-Za-z0-9_]+)*', text):
                 raise ValueError('Invalid Bluetooth object reference')
             if key == 'Address' and not MAC_ADDRESS.fullmatch(text):
@@ -669,47 +733,16 @@ def validate_radio_record(record):
                 raise ValueError('Invalid Bluetooth UUID')
             if key == 'State' and text not in ('idle', 'pending', 'active', 'broadcasting'):
                 raise ValueError('Invalid Bluetooth transport state')
-            if expected is int and (not text.isdecimal() or not 0 <= int(text) <= {'Codec': 255, 'Volume': 127, 'Delay': 65535}[key]):
+            if expected is int and (not 0 <= text <= {'Codec': 255, 'Volume': 127, 'Delay': 65535}[key]):
                 raise ValueError('Invalid Bluetooth numeric property')
             if expected is list:
-                data = json.loads(text, object_pairs_hook=unique_keys)
-                if not isinstance(data, list) or len(data) > 65536:
+                data = text
+                if len(data) > 65536:
                     raise ValueError('Invalid Bluetooth list')
                 if key == 'UUIDs' and any(not isinstance(v, str) or not BLUETOOTH_UUID.fullmatch(v) for v in data):
                     raise ValueError('Invalid Bluetooth service UUIDs')
                 if key == 'Configuration' and any(type(v) is not int or not 0 <= v <= 255 for v in data):
                     raise ValueError('Invalid Bluetooth configuration')
-        if record['kind'] == 'net' and key in WLAN_FIELDS:
-            if key == 'wlan_bands':
-                bands = json.loads(text, object_pairs_hook=unique_keys)
-                if not isinstance(bands, list) or len(bands) > 256:
-                    raise ValueError('Invalid WLAN bands')
-                for band in bands:
-                    if (not isinstance(band, dict) or not {'band', 'iftypes'} <= band.keys()
-                            or set(band) - {'band', 'iftypes', 'he_phy', 'he_mcs', 'later_phy'}
-                            or type(band['band']) is not int or not 0 <= band['band'] <= 255
-                            or not isinstance(band['iftypes'], list) or len(band['iftypes']) > 256
-                            or any(type(v) is not int or not 0 <= v <= 255 for v in band['iftypes'])
-                            or ('later_phy' in band and type(band['later_phy']) is not bool)):
-                        raise ValueError('Invalid WLAN band capability')
-                    for name, lengths in (('he_phy', (11,)), ('he_mcs', (4, 8, 12))):
-                        if name in band:
-                            raw = band[name]
-                            if (not isinstance(raw, list) or len(raw) not in lengths
-                                    or any(type(v) is not int or not 0 <= v <= 255 for v in raw)):
-                                raise ValueError('Invalid WLAN HE capability bytes')
-                    if 'he_phy' in band and 'he_mcs' in band:
-                        expected = 4 + (4 if band['he_phy'][0] & 8 else 0) + (4 if band['he_phy'][0] & 16 else 0)
-                        if len(band['he_mcs']) < expected:
-                            raise ValueError('WLAN HE MCS maps disagree with channel widths')
-            elif key == 'wlan_ssid':
-                if len(base64.b64decode(text, validate=True)) > 32:
-                    raise ValueError('Invalid WLAN SSID')
-            elif key == 'wlan_peer':
-                if not MAC_ADDRESS.fullmatch(text):
-                    raise ValueError('Invalid WLAN peer address')
-            elif not text.isdecimal() or not 0 <= int(text) <= 0xffffffff * (100000 if 'bitrate' in key else 1):
-                raise ValueError('Invalid WLAN numeric observation')
 
 
 def wireless_maximum(record):
@@ -721,7 +754,7 @@ def wireless_maximum(record):
         return {side: copy.deepcopy(iftype) for side in ('tx', 'rx')}
     sources = list(dict.fromkeys(item['sources'] + iftype['sources']))
     result = {side: unavailable(sources=sources) for side in ('tx', 'rx')}
-    for band in json.loads(item['value']):
+    for band in item['value']:
         if int(iftype['value']) not in band['iftypes'] or not all(k in band for k in ('he_phy', 'he_mcs')):
             continue
         phy, raw = band['he_phy'], bytes(band['he_mcs'])
@@ -764,20 +797,44 @@ def directional_color_rate(rates):
     return unavailable()
 
 
+# Field offsets in the Linux UAPI output buffers.
+VIDEO_FORMAT_FIELDS = {'width': (0, 'I'), 'height': (4, 'I'), 'pixelformat': (8, 'I')}
+VIDEO_PARAMETER_FIELDS = {'numerator': (12, 'I'), 'denominator': (16, 'I')}
 QUERY_FIELDS = {
-    'drm_connector': ('encoder_id',),
-    'drm_encoder': ('crtc_id',),
-    'drm_crtc': ('mode_valid', 'width', 'height', 'clock', 'htotal', 'vtotal', 'flags', 'vscan'),
-    'v4l2_capability': ('capabilities', 'device_caps'),
-    'v4l2_format_capture': ('width', 'height', 'pixelformat'),
-    'v4l2_format_output': ('width', 'height', 'pixelformat'),
-    'v4l2_parameters_capture': ('numerator', 'denominator'),
-    'v4l2_parameters_output': ('numerator', 'denominator'),
+    'drm_connector': (80, {'encoder_id': (44, 'I')}),
+    'drm_encoder': (20, {'crtc_id': (8, 'I')}),
+    'drm_crtc': (104, {'mode_valid': (32, 'I'), 'clock': (36, 'I'), 'width': (40, 'H'),
+                      'htotal': (46, 'H'), 'height': (50, 'H'), 'vtotal': (56, 'H'),
+                      'vscan': (58, 'H'), 'flags': (64, 'I')}),
+    'v4l2_capability': (104, {'capabilities': (84, 'I'), 'device_caps': (88, 'I')}),
+    'v4l2_format_capture': (200, VIDEO_FORMAT_FIELDS),
+    'v4l2_format_output': (200, VIDEO_FORMAT_FIELDS),
+    'v4l2_parameters_capture': (204, VIDEO_PARAMETER_FIELDS),
+    'v4l2_parameters_output': (204, VIDEO_PARAMETER_FIELDS),
 }
 
 
 def query_data(item):
-    return json.loads(item['value']) if item['status'] == 'known' else {}
+    if item['status'] != 'known':
+        return {}
+    query = item.get('query')
+    if query not in QUERY_FIELDS or item.get('encoding') != 'base64':
+        raise ValueError('Invalid device query encoding')
+    order = item.get('byte_order')
+    if order not in ('little', 'big'):
+        raise ValueError('Invalid device query byte order')
+    size, fields = QUERY_FIELDS[query]
+    offset = 0
+    if query.startswith('v4l2_format_'):
+        offset = item.get('union_offset')
+        if offset not in (4, 8):
+            raise ValueError('Invalid V4L2 format alignment')
+    raw = base64.b64decode(item['value'], validate=True)
+    if len(raw) != size + offset or query == 'drm_connector' and any(raw[:32]):
+        raise ValueError('Invalid device query buffer')
+    order = '<' if order == 'little' else '>'
+    return {field: struct.unpack_from(order + fmt, raw, offset + position)[0]
+            for field, (position, fmt) in fields.items()}
 
 
 def ioctl_request(letter, number, size, read_only=False):
@@ -827,13 +884,17 @@ class DeviceQueries:
             raise
         return fd
 
-    def query(self, fd, source, name, request, buffer, decode):
+    def query(self, fd, source, name, request, buffer, query, **metadata):
         source += '/' + name
         if request is None:
             return unavailable(sources=[source], error='Device query ABI not exposed')
         try:
             fcntl.ioctl(fd, request, buffer, True)
-            return fact(json.dumps(decode(buffer)), sources=[source], operation='ioctl')
+            if query == 'drm_connector':
+                buffer[:32] = bytes(32)  # Four userspace array pointers.
+                metadata['mode_buffer'] = base64.b64encode(metadata['mode_buffer']).decode('ascii')
+            return fact(base64.b64encode(buffer).decode('ascii'), sources=[source], operation='ioctl',
+                        encoding='base64', byte_order=sys.byteorder, query=query, **metadata)
         except OSError as exc:
             return self.failure(exc, source)
 
@@ -855,30 +916,21 @@ class DeviceQueries:
             struct.pack_into('=I', buffer, 32, 1)  # Never force-probe a connector.
             struct.pack_into('=I', buffer, 48, connector_id)
             attrs['drm_connector'] = self.query(fd, source, 'DRM_IOCTL_MODE_GETCONNECTOR',
-                ioctl_request('d', 0xa7, 80), buffer,
-                lambda b: {'encoder_id': struct.unpack_from('=I', b, 44)[0]})
+                ioctl_request('d', 0xa7, 80), buffer, 'drm_connector', mode_buffer=temporary_mode)
             encoder = query_data(attrs['drm_connector']).get('encoder_id', 0)
             if not encoder:
                 return attrs
             buffer = bytearray(20)
             struct.pack_into('=I', buffer, 0, encoder)
             attrs['drm_encoder'] = self.query(fd, source, 'DRM_IOCTL_MODE_GETENCODER',
-                ioctl_request('d', 0xa6, 20), buffer,
-                lambda b: {'crtc_id': struct.unpack_from('=I', b, 8)[0]})
+                ioctl_request('d', 0xa6, 20), buffer, 'drm_encoder')
             crtc = query_data(attrs['drm_encoder']).get('crtc_id', 0)
             if not crtc:
                 return attrs
             buffer = bytearray(104)
             struct.pack_into('=I', buffer, 12, crtc)
-            def decode_mode(b):
-                clock = struct.unpack_from('=I', b, 36)[0]
-                dimensions = struct.unpack_from('=10H', b, 40)
-                return {'mode_valid': struct.unpack_from('=I', b, 32)[0],
-                        'clock': clock, 'width': dimensions[0], 'height': dimensions[5],
-                        'htotal': dimensions[3], 'vtotal': dimensions[8], 'vscan': dimensions[9],
-                        'flags': struct.unpack_from('=I', b, 64)[0]}
             attrs['drm_crtc'] = self.query(fd, source, 'DRM_IOCTL_MODE_GETCRTC',
-                ioctl_request('d', 0xa1, 104), buffer, decode_mode)
+                ioctl_request('d', 0xa1, 104), buffer, 'drm_crtc')
             return attrs
         finally:
             if owns_fd:
@@ -895,8 +947,7 @@ class DeviceQueries:
             return attrs
         try:
             attrs['v4l2_capability'] = self.query(fd, source, 'VIDIOC_QUERYCAP',
-                ioctl_request('V', 0, 104, True), bytearray(104),
-                lambda b: dict(zip(('capabilities', 'device_caps'), struct.unpack_from('=II', b, 84))))
+                ioctl_request('V', 0, 104, True), bytearray(104), 'v4l2_capability')
             caps = effective_video_caps(attrs['v4l2_capability'])
             if caps is None or caps & (0x4000 | 0x8000):
                 return attrs
@@ -912,13 +963,11 @@ class DeviceQueries:
                 buffer = bytearray(size)
                 struct.pack_into('=I', buffer, 0, stream_type)
                 attrs['v4l2_format_' + direction] = self.query(fd, source, 'VIDIOC_G_FMT/' + direction,
-                    ioctl_request('V', 4, size), buffer,
-                    lambda b: dict(zip(('width', 'height', 'pixelformat'), struct.unpack_from('=III', b, offset))))
+                    ioctl_request('V', 4, size), buffer, 'v4l2_format_' + direction, union_offset=offset)
                 buffer = bytearray(204)
                 struct.pack_into('=I', buffer, 0, stream_type)
                 attrs['v4l2_parameters_' + direction] = self.query(fd, source, 'VIDIOC_G_PARM/' + direction,
-                    ioctl_request('V', 21, 204), buffer,
-                    lambda b: dict(zip(('numerator', 'denominator'), struct.unpack_from('=II', b, 12))))
+                    ioctl_request('V', 21, 204), buffer, 'v4l2_parameters_' + direction)
             return attrs
         finally:
             os.close(fd)
@@ -1043,15 +1092,14 @@ def discover_devtmpfs_mount():
 
 
 def route_links(namespace=None):
-    """Read link kinds with a bounded read-only rtnetlink dump."""
-    result, received = {}, 0
+    request = bytes(16)
+    if namespace is not None:
+        request += struct.pack('=HHi', 8, 46, namespace)
+    result, received = [], 0
     with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as sock:
         sock.settimeout(3)
         sock.bind((0, 0))
-        request = bytes(16)
-        if namespace is not None:
-            request += struct.pack('=HHi', 8, 46, namespace)
-        sock.send(struct.pack('=IHHII', len(request) + 16, 18, 0x301, 1, 0) + request)
+        sock.send(struct.pack('=IHHII', 16 + len(request), 18, 0x301, 1, 0) + request)
         while received <= 16 * 1024 * 1024:
             packet = sock.recv(1048576)
             if not packet:
@@ -1066,43 +1114,51 @@ def route_links(namespace=None):
                 offset += (length + 3) & ~3
                 if flags & 4:
                     raise OSError(errno.EINTR, 'Interrupted link dump')
-                if kind == 3:
-                    return result
-                if kind == 2:
-                    code = struct.unpack_from('=i', body)[0]
+                if kind in (2, 3):
+                    code = struct.unpack_from('=i', body)[0] if body else 0
                     if code:
-                        raise OSError(-code, os.strerror(-code))
-                if kind != 16:
-                    continue
-                attrs = netlink_attributes(body[16:])
-                name = attrs.get(3, b'').rstrip(b'\0').decode()
-                info = netlink_attributes(attrs.get(18, b''))
-                net_kind = info.get(1, b'').rstrip(b'\0').decode()
-                data = netlink_attributes(info.get(2, b'')) if net_kind in ('vlan', 'bond', 'bridge', 'tun') else {}
-                result[name] = {'net_kind': net_kind}
-                if len(body) >= 16 and struct.unpack_from('=i', body, 4)[0] > 0:
-                    result[name]['ifindex'] = str(struct.unpack_from('=i', body, 4)[0])
-                for key, ident, fmt in [('iflink', 5, '=I'), ('peer_netnsid', 37, '=i')]:
-                    if ident in attrs:
-                        result[name][key] = str(struct.unpack(fmt, attrs[ident])[0])
-                if 1 in attrs:
-                    result[name]['address'] = ':'.join(format(byte, '02x') for byte in attrs[1])
-                if 16 in attrs:
-                    result[name]['operstate'] = {0: 'unknown', 1: 'notpresent', 2: 'down', 3: 'lowerlayerdown',
-                                                4: 'testing', 5: 'dormant', 6: 'up'}.get(attrs[16][0], 'unknown')
-                if net_kind == 'veth':
-                    result[name]['peer_namespace'] = ('nsid ' + result[name]['peer_netnsid']
-                        if int(result[name].get('peer_netnsid', '-1')) >= 0 else
-                        'Unknown' if 37 in attrs else 'Current')
-                if net_kind == 'tun' and 3 in data:
-                    result[name]['tun_type'] = str(struct.unpack('=B', data[3])[0])
-                fields = {'vlan': (1, 'vlan_id', '=H'), 'bond': (1, 'bond_mode', '=B'),
-                          'bridge': (7, 'bridge_vlan_filtering', '=B')}
-                if net_kind in fields:
-                    ident, key, fmt = fields[net_kind]
-                    if ident in data and len(data[ident]) == struct.calcsize(fmt):
-                        result[name][key] = str(struct.unpack(fmt, data[ident])[0])
+                        raise OSError(abs(code), os.strerror(abs(code)))
+                    if kind == 3:
+                        return result
+                if kind == 16:
+                    result.append(base64.b64encode(body).decode('ascii'))
         raise ValueError('Oversized link dump')
+
+
+def link_data(item):
+    result = {}
+    for body, order in message_bodies(item):
+        if len(body) < 16:
+            raise ValueError('Truncated link reply')
+        attrs = netlink_attributes(body[16:], order)
+        name = attrs.get(3, b'').rstrip(b'\0').decode('utf-8', errors='surrogateescape')
+        info = netlink_attributes(attrs.get(18, b''), order)
+        net_kind = info.get(1, b'').rstrip(b'\0').decode()
+        data = netlink_attributes(info.get(2, b''), order) if net_kind in ('vlan', 'bond', 'bridge', 'tun') else {}
+        result[name] = {'net_kind': net_kind}
+        if len(body) >= 16 and struct.unpack_from(order + 'i', body, 4)[0] > 0:
+            result[name]['ifindex'] = str(struct.unpack_from(order + 'i', body, 4)[0])
+        for key, ident, fmt in [('iflink', 5, '=I'), ('peer_netnsid', 37, '=i')]:
+            if ident in attrs:
+                result[name][key] = str(struct.unpack(order + fmt[1:], attrs[ident])[0])
+        if 1 in attrs:
+            result[name]['address'] = ':'.join(format(byte, '02x') for byte in attrs[1])
+        if 16 in attrs:
+            result[name]['operstate'] = {0: 'unknown', 1: 'notpresent', 2: 'down', 3: 'lowerlayerdown',
+                                        4: 'testing', 5: 'dormant', 6: 'up'}.get(attrs[16][0], 'unknown')
+        if net_kind == 'veth':
+            result[name]['peer_namespace'] = ('nsid ' + result[name]['peer_netnsid']
+                if int(result[name].get('peer_netnsid', '-1')) >= 0 else
+                'Unknown' if 37 in attrs else 'Current')
+        if net_kind == 'tun' and 3 in data:
+            result[name]['tun_type'] = str(struct.unpack('=B', data[3])[0])
+        fields = {'vlan': (1, 'vlan_id', '=H'), 'bond': (1, 'bond_mode', '=B'),
+                  'bridge': (7, 'bridge_vlan_filtering', '=B')}
+        if net_kind in fields:
+            ident, key, fmt = fields[net_kind]
+            if ident in data and len(data[ident]) == struct.calcsize(fmt):
+                result[name][key] = str(struct.unpack(order + fmt[1:], data[ident])[0])
+    return result
 
 
 def namespace_names(errors, root=None):
@@ -1131,34 +1187,54 @@ def namespace_names(errors, root=None):
                     raise OSError(abs(code) or errno.EIO, 'Namespace-ID query failed')
                 if kind != 88:
                     raise ValueError('Unexpected namespace-ID reply')
-                attrs = netlink_attributes(packet[20:length])
-                ident = struct.unpack('=i', attrs[1])[0]
-                if ident >= 0:
-                    names.setdefault(ident, []).append(entry.name)
+                names[entry.name] = message_fact([base64.b64encode(packet[16:length]).decode('ascii')],
+                                                 'netlink/route/namespace-names/' + entry.name)
         except (OSError, ValueError, KeyError, struct.error) as exc:
-            errors.append(query_failure(exc, 'netlink/route/namespace-names/' + entry.name))
+            failure = query_failure(exc, 'netlink/route/namespace-names/' + entry.name)
+            names[entry.name] = failure
+            errors.append(failure)
     return names
 
 
-def collect_veth_peers(records, errors, netns=None):
-    veths = [r for r in records if r['kind'] == 'net' and value(attribute(r, 'net_kind')) == 'veth']
-    if not veths:
-        return
-    namespaces = sorted({int(value(attribute(r, 'peer_netnsid'))) for r in veths
-                         if value(attribute(r, 'peer_netnsid'), '').isdecimal()})
-    names = namespace_names(errors, netns) if namespaces else {}
+def collect_veth_peers(links, errors, netns=None):
+    namespaces = sorted({int(item['peer_netnsid']) for item in link_data(links).values()
+                         if item['net_kind'] == 'veth' and item.get('peer_netnsid', '').isdecimal()})
 
     def query(namespace):
+        source = 'netlink/route/peers/nsid-' + str(namespace)
         try:
-            return route_links(namespace), None
+            return message_fact(route_links(namespace), source)
         except (OSError, ValueError, struct.error) as exc:
-            return {}, query_failure(exc, 'netlink/route/peers/nsid-' + str(namespace))
+            return query_failure(exc, source)
 
     with ThreadPoolExecutor(max_workers=8) as workers:
-        snapshots = dict(zip(namespaces, workers.map(query, namespaces)))
-    for _, error in snapshots.values():
-        if error:
-            errors.append(error)
+        snapshots = dict(zip(map(str, namespaces), workers.map(query, namespaces)))
+    errors.extend(item for item in snapshots.values() if item['status'] != 'known')
+    return snapshots, namespace_names(errors, netns) if namespaces else {}
+
+
+def interpret_links(records, facts):
+    link_dump = facts.get('link_dump', unavailable())
+    network = link_data(link_dump)
+    snapshots = {int(ident): (link_data(item), item if item['status'] != 'known' else None)
+                 for ident, item in facts.get('peer_dumps', {}).items()}
+    names = {}
+    for name, item in facts.get('namespace_replies', {}).items():
+        for body, order in message_bodies(item):
+            attrs = netlink_attributes(body[4:], order)
+            if 1 in attrs and len(attrs[1]) == 4:
+                names.setdefault(struct.unpack(order + 'i', attrs[1])[0], []).append(name)
+    for record in records:
+        if record['kind'] != 'net':
+            continue
+        attrs = record['attributes']
+        for key, kind in [('bond_mode', 'bond'), ('bridge_vlan_filtering', 'bridge'), ('tun_flags', 'tun')]:
+            item = attribute(record, key)
+            if item['status'] == 'known':
+                attrs['net_kind'] = fact(kind, sources=item['sources'])
+        for key, raw in network.get(record['name'], {}).items():
+            attrs[key] = fact(raw, sources=link_dump['sources'])
+    veths = [r for r in records if r['kind'] == 'net' and value(attribute(r, 'net_kind')) == 'veth']
     current = {value(attribute(r, 'ifindex')): r for r in veths}
     for record in veths:
         attrs = record['attributes']
@@ -1173,7 +1249,7 @@ def collect_veth_peers(records, errors, netns=None):
                 peer['name'] = candidate['name']
         elif value(attribute(record, 'peer_netnsid'), '').isdecimal():
             ident = int(value(attribute(record, 'peer_netnsid')))
-            snapshot, failure = snapshots[ident]
+            snapshot, failure = snapshots.get(ident, ({}, None))
             for name, item in snapshot.items():
                 if (item.get('ifindex') == peer_index and item.get('net_kind') == 'veth'
                         and item.get('iflink') == value(attribute(record, 'ifindex'))):
@@ -1188,163 +1264,42 @@ def collect_veth_peers(records, errors, netns=None):
                              copy.deepcopy(failure) if failure else unavailable('unknown', [source]))
 
 
-def interface_routes():
-    """Read interface-bound forwarding routes, including multipath nexthops."""
-    result, received = {}, 0
-    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as sock:
-        sock.settimeout(3)
-        sock.bind((0, 0))
-        sock.send(struct.pack('=IHHII', 28, 26, 0x301, 1, 0) + bytes(12))
-        while received <= 16 * 1024 * 1024:
-            packet = sock.recv(1048576)
-            if not packet:
-                raise ValueError('Incomplete route dump')
-            received += len(packet)
-            offset = 0
-            while offset + 16 <= len(packet):
-                length, kind, flags, seq, pid = struct.unpack_from('=IHHII', packet, offset)
-                if length < 16 or offset + length > len(packet):
-                    raise ValueError('Invalid route netlink message')
-                body = packet[offset + 16:offset + length]
-                offset += (length + 3) & ~3
-                if flags & 4:
-                    raise OSError(errno.EINTR, 'Interrupted route dump')
-                if kind in (2, 3):
-                    code = struct.unpack_from('=i', body)[0] if body else 0
-                    if code:
-                        raise OSError(abs(code), os.strerror(abs(code)))
-                    if kind == 3:
-                        return result
-                if kind == 24:
-                    for index, route in decode_route(body):
-                        result.setdefault(index, []).append(route)
-        raise ValueError('Oversized route dump')
+def message_fact(messages, source):
+    return fact(messages, sources=[source], encoding='base64', byte_order=sys.byteorder)
 
 
-def decode_route(body):
-    family, dst_len, src_len, tos, table, protocol, scope, kind, flags = struct.unpack_from('=BBBBBBBBI', body)
-    if family not in (socket.AF_INET, socket.AF_INET6) or flags & 0x200:
-        return []
-    attrs = netlink_attributes(body[12:])
-
-    def number(attrs, key, default=None):
-        return struct.unpack('=I', attrs[key])[0] if key in attrs else default
-
-    table = number(attrs, 15, table)
-    if table == 255:
-        return []
-
-    def address(attrs, key):
-        return socket.inet_ntop(family, attrs[key]) if key in attrs else ''
-
-    def gateway(attrs):
-        if 18 in attrs:  # RTA_VIA can use a different address family.
-            via_family = struct.unpack_from('=H', attrs[18])[0]
-            return socket.inet_ntop(via_family, attrs[18][2:])
-        return address(attrs, 5)
-
-    destination = address(attrs, 1)
-    source = address(attrs, 2)
-    route = dict(family=4 if family == socket.AF_INET else 6,
-                 destination=destination + '/' + str(dst_len) if dst_len else 'default',
-                 source=address(attrs, 7), gateway=gateway(attrs),
-                 **{'from': source + '/' + str(src_len) if src_len else ''},
-                 metric=number(attrs, 6), table=table, protocol=protocol, scope=scope,
-                 type=kind, tos=tos, flags=0, weight=None,
-                 preference=struct.unpack('=B', attrs[20])[0] if 20 in attrs else None)
-    if 9 not in attrs:
-        index = number(attrs, 4)
-        return [(index, route)] if index else []
-    result, data, offset = [], attrs[9], 0
-    while offset < len(data):
-        length, flags, hops, index = struct.unpack_from('=HBBi', data, offset)
-        if length < 8 or offset + length > len(data):
-            raise ValueError('Invalid route nexthop')
-        hop = netlink_attributes(data[offset + 8:offset + length])
-        item = dict(route, gateway=gateway(hop) or route['gateway'], flags=flags, weight=hops + 1)
-        if index > 0:
-            result.append((index, item))
-        offset += (length + 3) & ~3
-    return result
-
-
-def validate_routes(item):
+def message_bodies(item):
     if item['status'] != 'known':
         return
-    routes = json.loads(item['value'], object_pairs_hook=unique_keys)
-    integers = {'family', 'table', 'protocol', 'scope', 'type', 'tos', 'flags'}
-    optional = {'metric', 'weight', 'preference'}
-    strings = {'destination', 'gateway', 'source', 'from'}
-    if not isinstance(routes, list):
-        raise ValueError('Invalid interface routes')
-    for row in routes:
-        if (not isinstance(row, dict) or set(row) != integers | optional | strings
-                or any(type(row[k]) is not int or not 0 <= row[k] <= 0xffffffff for k in integers)
-                or any(row[k] is not None and (type(row[k]) is not int or not 0 <= row[k] <= 0xffffffff) for k in optional)
-                or any(not isinstance(row[k], str) for k in strings) or row['family'] not in (4, 6)):
-            raise ValueError('Invalid interface route fields')
-        version = row['family']
-        for key in strings:
-            raw = row[key]
-            if key == 'destination' and raw == 'default':
-                continue
-            if not raw and key != 'destination':
-                continue
-            parsed = ipaddress.ip_network(raw) if key in ('destination', 'from') else ipaddress.ip_address(raw)
-            if key != 'gateway' and parsed.version != version:
-                raise ValueError('Invalid route address family')
+    if item.get('byte_order') not in ('little', 'big') or item.get('encoding') != 'base64':
+        raise ValueError('Invalid netlink reply encoding')
+    if not isinstance(item['value'], list):
+        raise ValueError('Invalid netlink reply')
+    order = '<' if item['byte_order'] == 'little' else '>'
+    for encoded in item['value']:
+        if not isinstance(encoded, str):
+            raise ValueError('Invalid netlink message')
+        yield bytearray(base64.b64decode(encoded, validate=True)), order
 
 
-def network_route_lines(record):
-    raw = value(attribute(record, 'routes'))
-    if raw is None:
+def lvm_rows(item):
+    if item['status'] != 'known':
         return []
-    routes = json.loads(raw)
-    protocols = {2: 'kernel', 3: 'boot', 4: 'static', 9: 'ra', 16: 'dhcp'}
-    scopes = {0: 'global', 200: 'site', 253: 'link', 254: 'host', 255: 'nowhere'}
-    types = {2: 'local', 3: 'broadcast', 5: 'multicast', 6: 'blackhole',
-             7: 'unreachable', 8: 'prohibit', 9: 'throw'}
-
-    def order(route):
-        network = ipaddress.ip_network(route['destination']) if route['destination'] != 'default' else None
-        return (route['family'], route['table'], int(network.network_address) if network else -1,
-                network.prefixlen if network else 0, route['metric'] if route['metric'] is not None else -1,
-                route['gateway'], route['source'], json.dumps(route, sort_keys=True))
-
-    lines, seen = [], set()
-    for route in sorted(routes, key=order):
-        parts = [route['destination']]
-        if route['type'] != 1:
-            parts.insert(0, types.get(route['type'], 'type ' + str(route['type'])))
-        for key, label in [('from', 'from'), ('gateway', 'via')]:
-            if route[key]:
-                parts.append(label)
-                if key == 'gateway' and ipaddress.ip_address(route[key]).version != route['family']:
-                    parts.append('inet6' if ':' in route[key] else 'inet')
-                parts.append(route[key])
-        if route['table'] != 254:
-            parts += ['table', str(route['table'])]
-        if route['protocol']:
-            parts += ['proto', protocols.get(route['protocol'], str(route['protocol']))]
-        if route['scope']:
-            parts += ['scope', scopes.get(route['scope'], str(route['scope']))]
-        if route['source']:
-            parts += ['src', route['source']]
-        if route['metric'] is not None:
-            parts += ['metric', str(route['metric'])]
-        if route['tos']:
-            parts += ['tos', str(route['tos'])]
-        if route['weight'] is not None:
-            parts += ['weight', str(route['weight'])]
-        if route['flags'] & 16:
-            parts.append('linkdown')
-        if route['preference'] is not None:
-            parts += ['pref', {0: 'medium', 1: 'high', 3: 'low'}.get(route['preference'], str(route['preference']))]
-        line = ' '.join(parts)
-        if (route['family'], line) not in seen:
-            seen.add((route['family'], line))
-            lines.append(line)
-    return lines
+    document = json.loads(base64.b64decode(item['value'], validate=True), object_pairs_hook=unique_keys)
+    if not isinstance(document, dict) or not isinstance(document.get('report'), list):
+        raise ValueError('Invalid LVM report')
+    rows = []
+    for group in document['report']:
+        if not isinstance(group, dict) or not isinstance(group.get('pv', []), list):
+            raise ValueError('Invalid LVM report group')
+        for row in group.get('pv', []):
+            fields = {'pv_name', 'pv_uuid', 'vg_name', 'vg_uuid', 'pv_size'}
+            if (not isinstance(row, dict) or not fields <= row.keys()
+                    or any(not isinstance(row[key], str) for key in fields | (
+                        row.keys() & {'pv_free', 'vg_size', 'vg_free'}))):
+                raise ValueError('Invalid LVM report row')
+            rows.append(row)
+    return rows
 
 
 def lvm_report(device_root):
@@ -1359,23 +1314,31 @@ def lvm_report(device_root):
                                  '--units', 'b', '--nosuffix', '-o',
                                  'pv_name,pv_uuid,vg_name,vg_uuid,pv_size,pv_free,vg_size,vg_free'],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=15, universal_newlines=True,
+                                timeout=15,
                                 env=dict(os.environ, DM_DEV_DIR=str(device_root)))
-        if report.returncode or (os.geteuid() != 0 and 'Failure' in report.stderr):
-            raise OSError(errno.EACCES if os.geteuid() else errno.EIO, report.stderr.strip())
-        rows = [row for group in json.loads(report.stdout)['report'] for row in group.get('pv', [])]
+        stderr = report.stderr.decode('utf-8', errors='replace')
+        if report.returncode or (os.geteuid() != 0 and 'Failure' in stderr):
+            raise OSError(errno.EACCES if os.geteuid() else errno.EIO, stderr.strip())
+        result = fact(base64.b64encode(report.stdout).decode('ascii'), sources=[source], encoding='base64', devices={})
+        try:
+            rows = lvm_rows(result)
+        except ValueError:
+            return result
         for row in rows:
+            name = row['pv_name']
+            if name in result['devices']:
+                continue
             try:
-                path = Path(row['pv_name']).resolve()
+                path = Path(name).resolve()
                 path.relative_to(device_root)
                 observed = path.stat()
-                if not stat.S_ISBLK(observed.st_mode):
-                    raise ValueError('PV path is not a block device')
-                dev = observed.st_rdev
-                row['dev'] = str(os.major(dev)) + ':' + str(os.minor(dev))
-            except (OSError, ValueError):
-                row['dev'] = ''
-        return fact(json.dumps(rows), sources=[source])
+                result['devices'][name] = fact({'st_mode': observed.st_mode, 'st_rdev': observed.st_rdev},
+                                               sources=[source], operation='stat')
+            except OSError as exc:
+                result['devices'][name] = query_failure(exc, source)
+            except ValueError as exc:
+                result['devices'][name] = unavailable('not_applicable', [source], error=str(exc))
+        return result
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         return query_failure(exc, source)
 
@@ -1394,31 +1357,24 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
     if live_devices:
         device_root = Path(discover_devtmpfs_mount() if devtmpfs is None else devtmpfs).resolve()
         os.listdir(device_root)  # Reject an unusable device directory before collection.
-    admin = None
+    cap_eff = None
     try:
         status = Path("/proc/self/status").read_text()
         match = re.search(r"^CapEff:\s*([0-9a-f]+)$", status, re.M)
         if match:
-            admin = bool(int(match[1], 16) & (1 << 21))
+            cap_eff = match[1]
     except OSError:
         pass
     pci_names = load_ids(pci_ids, ["/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids"])
     usb_names = load_ids(usb_ids, ["/usr/share/hwdata/usb.ids", "/usr/share/misc/usb.ids", "/var/lib/usbutils/usb.ids"])
     records, ancestors = [], {}
-    network = {}
+    link_dump = unavailable(sources=['netlink/route/links'])
     if live_devices:
         try:
-            network = route_links()
+            link_dump = message_fact(route_links(), 'netlink/route/links')
         except (OSError, ValueError, struct.error) as exc:
-            fs.errors.append(query_failure(exc, 'netlink/route/links'))
-    routes, route_error = {}, None
-    if live_devices:
-        try:
-            routes = interface_routes()
-        except (OSError, ValueError, struct.error) as exc:
-            route_error = query_failure(exc, 'netlink/route/routes')
-            fs.errors.append(route_error)
-
+            link_dump = query_failure(exc, 'netlink/route/links')
+            fs.errors.append(link_dump)
     def collect_record(job):
         kind, index, attributes, name = job
         fs = Sysfs(root_path)
@@ -1468,51 +1424,22 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                 record['attributes'][attr] = unavailable()
             else:
                 record["attributes"][attr] = fs.read(attr_base + "/" + attr)
-        if kind == 'net' and is_wlan(record):
-            query_source = 'netlink/nl80211/' + name
-            record['attributes'].update({key: unavailable(sources=[query_source + '/' + key]) for key in WLAN_FIELDS})
-            if live_devices and value(record['attributes']['ifindex'], '').isdecimal():
+        if live_devices and kind == 'net' and is_wlan(record):
+            index_value = value(attribute(record, 'ifindex'), '')
+            if index_value.isdecimal():
+                source = 'netlink/nl80211/' + name
                 try:
-                    query = wireless_query(int(value(record['attributes']['ifindex'])))
-                    station_error = query.pop('station_error', None)
-                    capability_error = query.pop('capability_error', None)
-                    for key, raw in query.items():
-                        item = fact(raw, sources=[query_source + '/' + key])
-                        try:
-                            validate_radio_record({'kind': 'net', 'attributes': {key: item}})
-                        except (ValueError, TypeError) as exc:
-                            item = query_failure(exc, query_source + '/' + key)
-                            item['raw_value'] = raw
-                        record['attributes'][key] = item
-                    if station_error:
-                        for key in ('wlan_peer', 'wlan_tx_bitrate', 'wlan_rx_bitrate'):
-                            record['attributes'][key] = query_failure(station_error, query_source + '/' + key)
-                    if capability_error:
-                        record['attributes']['wlan_bands'] = query_failure(capability_error, query_source + '/wlan_bands')
+                    record['wireless_replies'] = wireless_query(int(index_value), source)
                 except (OSError, ValueError, struct.error, IndexError, KeyError) as exc:
-                    for key in WLAN_FIELDS:
-                        record['attributes'][key] = query_failure(exc, query_source + '/' + key)
+                    record['wireless_replies'] = {'failure': query_failure(exc, source)}
         if kind in ('net', 'block'):
             if kind == 'net':
-                index_value = value(attribute(record, 'ifindex'), '')
-                record['attributes']['routes'] = (copy.deepcopy(route_error) if route_error else
-                    fact(json.dumps(routes.get(int(index_value), [])), sources=['netlink/route/routes/' + name])
-                    if live_devices and index_value.isdecimal() else unavailable())
-                for key, suffix, net_kind in [('bond_mode', 'bonding/mode', 'bond'),
-                                              ('bridge_vlan_filtering', 'bridge/vlan_filtering', 'bridge')]:
-                    item = fs.read(alias + '/' + suffix)
-                    record['attributes'][key] = item
-                    if item['status'] == 'known':
-                        record['attributes']['net_kind'] = fact(net_kind, sources=item['sources'])
-                for key, raw in network.get(name, {}).items():
-                    record['attributes'][key] = fact(raw, sources=['netlink/route/' + name + '/' + key])
+                for key, suffix in NETWORK_SYSFS_EXTRA.items():
+                    record['attributes'][key] = fs.read(alias + '/' + suffix)
                 record['links']['master'] = fs.resolved(alias + '/master')
                 entries = fs.entries(alias)
                 if 'tun_flags' in entries:
-                    item = fs.read(alias + '/tun_flags')
-                    record['attributes']['tun_flags'] = item
-                    if item['status'] == 'known':
-                        record['attributes']['net_kind'] = fact('tun', sources=item['sources'])
+                    record['attributes']['tun_flags'] = fs.read(alias + '/tun_flags')
                 for entry in entries:
                     if entry.startswith('lower_'):
                         record['links'][entry] = fs.resolved(alias + '/' + entry)
@@ -1530,7 +1457,7 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                     record['attributes'][key] = fs.read(alias + '/' + key)
                 sector = record['attributes']['queue/logical_block_size']
                 if sector['status'] == 'not_exposed' and value(attribute(record, 'partition')) is not None:
-                    record['attributes']['queue/logical_block_size'] = fs.read(path.rsplit('/', 1)[0] + '/queue/logical_block_size')
+                    record['attributes']['parent/queue/logical_block_size'] = fs.read(path.rsplit('/', 1)[0] + '/queue/logical_block_size')
                 for entry in fs.entries(alias + '/slaves'):
                     record['links']['slave:' + entry] = fs.resolved(alias + '/slaves/' + entry)
         if kind == "input_event":
@@ -1585,8 +1512,12 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                 if text not in ancestors:
                     ancestors[text] = {k: fs.resolved(text + "/" + k)
                                        for k in ("driver", "subsystem", "iommu_group")}
+    peer_dumps, namespace_replies = {}, {}
     if live_devices:
-        collect_veth_peers(records, fs.errors, netns)
+        try:
+            peer_dumps, namespace_replies = collect_veth_peers(link_dump, fs.errors, netns)
+        except (ValueError, struct.error) as exc:
+            fs.errors.append(query_failure(exc, 'netlink/route/peers'))
     if live_devices and any(r['kind'] == 'bluetooth_controller' for r in records):
         collect_bluetooth(records, fs.errors, system_bus)
     lvm = lvm_report(device_root) if live_devices else unavailable()
@@ -1600,10 +1531,11 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
     return {"target": target,
             "collection_account": account,
             "mode": "rootful" if os.geteuid() == 0 else "rootless",
-            "effective_uid": os.geteuid(), "cap_sys_admin": admin, "captured_at": now,
+            "effective_uid": os.geteuid(), "cap_eff": cap_eff, "captured_at": now,
             "kernel_release": platform.release(),
             "facts": {"records": records, "ancestors": ancestors,
-                      "lvm": lvm,
+                      "lvm": lvm, "link_dump": link_dump,
+                      "peer_dumps": peer_dumps, "namespace_replies": namespace_replies,
                       "pcie_services": fs.entries("bus/pci_express/devices"),
                       "errors": fs.errors}}
 
@@ -1662,8 +1594,8 @@ def validate_capture(capture):
         raise ValueError('Invalid capture privilege context')
     if (not isinstance(capture.get('captured_at'), str)
             or not isinstance(capture.get('kernel_release'), str)
-            or capture.get('cap_sys_admin') is not None
-            and type(capture['cap_sys_admin']) is not bool
+            or capture.get('cap_eff') is not None
+            and (not isinstance(capture['cap_eff'], str) or not re.fullmatch(r'[0-9a-f]+', capture['cap_eff']))
             or capture.get('collection_account') is not None
             and not isinstance(capture['collection_account'], str)):
         raise ValueError('Invalid capture metadata')
@@ -1674,22 +1606,38 @@ def validate_capture(capture):
     except ValueError as exc:
         raise ValueError('Invalid UTC capture timestamp') from exc
     facts = capture.get('facts')
-    if (not isinstance(facts, dict) or not isinstance(facts.get('records'), list)
+    fact_names = {'records', 'ancestors', 'pcie_services', 'errors', 'lvm',
+                  'link_dump', 'peer_dumps', 'namespace_replies'}
+    if (not isinstance(facts, dict) or facts.keys() - fact_names
+            or not isinstance(facts.get('records'), list)
             or not isinstance(facts.get('ancestors', {}), dict)
             or not isinstance(facts.get('pcie_services', []), list)
             or not isinstance(facts.get('errors', []), list)):
         raise ValueError('Invalid capture observations')
+    if 'link_dump' in facts:
+        validate_message_fact(facts['link_dump'])
+    for key in ('peer_dumps', 'namespace_replies'):
+        if key in facts:
+            if not isinstance(facts[key], dict):
+                raise ValueError('Invalid network query observations')
+            for name, item in facts[key].items():
+                if key == 'peer_dumps' and not re.fullmatch(r'[0-9]+', name):
+                    raise ValueError('Invalid network namespace ID')
+                validate_message_fact(item)
     if 'lvm' in facts:
-        validate_fact(facts['lvm'])
-        if value(facts['lvm']) is not None:
-            rows = json.loads(value(facts['lvm']))
-            fields = {'pv_name', 'pv_uuid', 'vg_name', 'vg_uuid', 'pv_size', 'dev'}
-            if (not isinstance(rows, list) or any(
-                    not isinstance(row, dict) or not fields <= set(row) <= fields | {'pv_free', 'vg_size', 'vg_free'}
-                    or any(not isinstance(v, str) for v in row.values())
-                    or row['dev'] and not re.fullmatch(r'\d+:\d+', row['dev'])
-                    for row in rows)):
-                raise ValueError('Invalid LVM report')
+        report = facts['lvm']
+        validate_fact(report)
+        if report['status'] == 'known':
+            if report.get('encoding') != 'base64' or not isinstance(report.get('devices'), dict):
+                raise ValueError('Invalid LVM device observations')
+            for item in report['devices'].values():
+                validate_fact(item, dict)
+                if item['status'] == 'known':
+                    observed = item['value']
+                    if (observed.keys() != {'st_mode', 'st_rdev'}
+                            or any(type(n) is not int or n < 0 for n in observed.values())
+                            or observed['st_rdev'] > 0xffffffffffffffff):
+                        raise ValueError('Invalid LVM device stat')
     for record in facts['records']:
         if (not isinstance(record, dict) or not isinstance(record.get('kind'), str)
                 or record['kind'] not in INDEXES
@@ -1707,21 +1655,29 @@ def validate_capture(capture):
         required = {'pci': {'vendor', 'device'}, 'block': {'size'}}.get(record['kind'], set())
         if not required <= record['attributes'].keys():
             raise ValueError('Missing required capture attributes for ' + record['kind'])
-        for key, fields in QUERY_FIELDS.items():
+        if 'wireless_replies' in record:
+            replies = record['wireless_replies']
+            if (record['kind'] != 'net' or not isinstance(replies, dict)
+                    or replies.keys() - {'family', 'interface', 'wiphy', 'stations', 'failure'}):
+                raise ValueError('Invalid wireless query observations')
+            for item in replies.values():
+                validate_message_fact(item)
+        if record['kind'] == 'net' and record['attributes'].keys() - NETWORK_SYSFS_FIELDS:
+            raise ValueError('Invalid network record attributes')
+        for key in QUERY_FIELDS:
             item = record['attributes'].get(key)
             if isinstance(item, dict) and item.get('status') == 'known':
                 try:
-                    data = json.loads(item['value'], object_pairs_hook=unique_keys)
-                    if (not isinstance(data, dict) or set(data) != set(fields)
-                            or any(type(v) is not int or not 0 <= v <= 0xffffffff for v in data.values())):
-                        raise ValueError('Invalid device query fields')
+                    if item.get('query') != key:
+                        raise ValueError('Misplaced device query')
+                    query_data(item)
                 except (ValueError, TypeError, KeyError) as exc:
                     raise ValueError('Invalid device query: ' + key) from exc
-        for item in (*record['attributes'].values(), *record['links'].values()):
+        for key, item in record['attributes'].items():
+            validate_fact(item, BLUEZ_PROPERTIES.get(record['kind'], {}).get(key, str))
+        for item in record['links'].values():
             validate_fact(item)
         validate_radio_record(record)
-        if record['kind'] == 'net' and 'routes' in record['attributes']:
-            validate_routes(record['attributes']['routes'])
         for item in record['links'].values():
             if item['status'] == 'known':
                 validate_path(item['value'])
@@ -1748,12 +1704,18 @@ def validate_capture(capture):
     return capture
 
 
-def validate_fact(item):
+def validate_message_fact(item):
+    validate_fact(item, list)
+    for _ in message_bodies(item):
+        pass
+
+
+def validate_fact(item, expected=str):
     if (not isinstance(item, dict) or not isinstance(item.get('status'), str)
             or item['status'] not in {'known', *STATUS_TEXT}
             or not isinstance(item.get('sources'), list)
             or not all(isinstance(s, str) for s in item['sources'])
-            or item['status'] == 'known' and not isinstance(item.get('value'), str)
+            or item['status'] == 'known' and type(item.get('value')) is not expected
             or item['status'] != 'known' and 'value' in item):
         raise ValueError('Invalid capture fact')
     for source in item['sources']:
@@ -1761,6 +1723,17 @@ def validate_fact(item):
     for key in ('bytes_read', 'reported_size'):
         if key in item and (type(item[key]) is not int or item[key] < 0):
             raise ValueError('Invalid capture read length')
+
+    if item['status'] == 'known' and 'encoding' in item and expected is str:
+        raw = item['value']
+        if item['encoding'] == 'base64':
+            length = len(base64.b64decode(raw, validate=True))
+        elif item['encoding'] == 'utf-8':
+            length = len(raw.encode('utf-8'))
+        else:
+            raise ValueError('Invalid capture encoding')
+        if item.get('bytes_read', length) != length:
+            raise ValueError('Capture byte count disagrees with raw bytes')
 
 
 def validate_path(path):
@@ -1797,7 +1770,6 @@ class CaptureSanitizer:
 
     def __init__(self):
         self.identities, self.mapping, self.copies = {}, None, {}
-        self.ip_paths = {4: set(), 6: set()}
 
     def token(self, family, raw):
         if not raw or raw.lower() in ('none', '(null)'):
@@ -1845,31 +1817,6 @@ class CaptureSanitizer:
             result = '-'.join(result[a:b] for a, b in ((0, 6), (6, 10), (10, 14), (14, 18), (18, 22), (22, 26), (26, 32)))
         if self.mapping is not None:
             self.copies[raw] = result
-        return result
-
-    def ip(self, raw):
-        if not raw or raw == 'default':
-            return raw
-        network = ipaddress.ip_network(raw) if '/' in raw else None
-        address = network.network_address if network else ipaddress.ip_address(raw)
-        if not int(address) and (network is None or network.prefixlen == 0):
-            return raw
-        length = network.prefixlen if network else address.max_prefixlen
-        bits = format(int(address), '0{}b'.format(address.max_prefixlen))[:length]
-        paths = self.ip_paths[address.version]
-        if self.mapping is None:
-            paths.add(bits)
-            return raw
-        seed = ipaddress.ip_address('192.0.2.1' if address.version == 4 else '2001:db8::1')
-        template = format(int(seed), '0{}b'.format(address.max_prefixlen))
-        output = ''.join(bit if bits[:i] in self.ip_branches[address.version] else template[i]
-                         for i, bit in enumerate(bits))
-        result = str(ipaddress.ip_address(int(output.ljust(address.max_prefixlen, '0'), 2)))
-        # Small IPv6 integers still need IPv6 syntax.
-        if address.version == 6:
-            result = str(ipaddress.IPv6Address(int(output.ljust(128, '0'), 2)))
-        result += '/' + str(length) if network else ''
-        self.copies[raw] = result
         return result
 
     def text(self, raw):
@@ -1922,6 +1869,30 @@ class CaptureSanitizer:
             offset = header >> 20
         return base64.b64encode(data).decode('ascii')
 
+    def replace_report_identifiers(self, document, rows):
+        identifiers = {row[key] for row in rows for key in ('pv_uuid', 'vg_uuid') if row[key]}
+        return re.sub(r'"(?:[^"\\]|\\.)*"', lambda match: (
+            json.dumps(self.copies[decoded]) if (decoded := json.loads(match[0])) in identifiers
+            else match[0]), document)
+
+    def message_fields(self, item, transform):
+        if item['status'] != 'known':
+            return
+        self.attribute_facts.add(id(item))
+        self.typed_facts.add(id(item))
+        messages = []
+        for body, order in message_bodies(item):
+            transform(body, order)
+            messages.append(base64.b64encode(body).decode('ascii'))
+        item['value'] = messages
+
+    def netlink_macs(self, body, order, offset, kinds):
+        for kind, first, last in netlink_attribute_offsets(body, offset, len(body), order):
+            if kind in kinds and 6 <= last - first <= 20:
+                address = ':'.join(format(byte, '02x') for byte in body[first:last])
+                replacement = self.token('mac' + str(last - first), address)
+                body[first:last] = bytes.fromhex(replacement.replace(':', ''))
+
     def fields(self, capture):
         self.attribute_facts, self.typed_facts = set(), set()
         for record in capture['facts']['records']:
@@ -1932,7 +1903,11 @@ class CaptureSanitizer:
                     if isinstance(item.get('raw_value'), str):
                         self.text(item['raw_value'])
                     continue
-                raw = item['value']
+                original = item['value']
+                raw = value(item)
+                if not isinstance(raw, str):
+                    self.typed_facts.add(id(item))
+                    continue
                 if key in ('serial', 'uniq') and raw and not self.mac.fullmatch(raw):
                     item['value'] = self.token('serial', raw)
                 elif key == 'subsysnqn' and raw and raw != 'nqn.2014-08.org.nvmexpress.discovery':
@@ -1950,12 +1925,6 @@ class CaptureSanitizer:
                     item['value'] = self.ata(raw)
                 elif record['kind'] == 'pci' and key == 'config':
                     item['value'] = self.pci_config(raw)
-                elif record['kind'] == 'net' and key == 'routes':
-                    routes = json.loads(raw)
-                    for row in routes:
-                        for field in ('destination', 'gateway', 'source', 'from'):
-                            row[field] = self.ip(row[field])
-                    item['value'] = json.dumps(routes)
                 elif key in self.text_fields:
                     self.text(raw)
                     continue
@@ -1965,21 +1934,34 @@ class CaptureSanitizer:
                     self.typed_facts.add(id(item))
                     continue
                 self.typed_facts.add(id(item))
-                if self.mapping is not None and item['value'] != raw and 'bytes_read' in item:
+                if item['value'] != original and item.get('encoding') == 'utf-8':
+                    start = len(original) - len(original.lstrip())
+                    end = len(original.rstrip())
+                    item['value'] = original[:start] + item['value'] + original[end:]
+                elif item['value'] != original and item.get('operation') == 'read_text':
+                    item['value'] = base64.b64encode(item['value'].encode('utf-8')).decode('ascii')
+                if self.mapping is not None and item['value'] != original and 'bytes_read' in item:
                     binary = item.get('encoding') == 'base64' or (record['kind'] == 'pci' and key == 'config')
                     item['bytes_read'] = (len(base64.b64decode(item['value'])) if binary
                                           else len(item['value'].encode('utf-8')))
+            for key, item in record.get('wireless_replies', {}).items():
+                if key in ('interface', 'stations'):
+                    self.message_fields(item, lambda body, order: self.netlink_macs(body, order, 4, {6}))
+        facts = capture['facts']
+        for item in (facts.get('link_dump', unavailable()), *facts.get('peer_dumps', {}).values()):
+            self.message_fields(item, lambda body, order: self.netlink_macs(body, order, 16, {1, 2, 54}))
         report = capture['facts'].get('lvm', {})
         if value(report) is not None:
             self.attribute_facts.add(id(report))
             self.typed_facts.add(id(report))
-            rows = json.loads(report['value'])
+            rows = lvm_rows(report)
             for row in rows:
                 for key in ('pv_uuid', 'vg_uuid'):
-                    row[key] = self.lvm_id(row[key])
-            report['value'] = json.dumps(rows)
-            if self.mapping is not None and 'bytes_read' in report:
-                report['bytes_read'] = len(report['value'].encode('utf-8'))
+                    self.lvm_id(row[key])
+            if self.mapping is not None:
+                document = base64.b64decode(report['value']).decode('utf-8')
+                document = self.replace_report_identifiers(document, rows)
+                report['value'] = base64.b64encode(document.encode('utf-8')).decode('ascii')
 
     def strings(self, obj, replace=False, key='', protected=False):
         if isinstance(obj, dict):
@@ -2019,13 +2001,6 @@ class CaptureSanitizer:
         self.strings(discovery)
         self.mapping = {family: {original: i for i, original in enumerate(sorted(values), 1)}
                         for family, values in self.identities.items()}
-        self.ip_branches = {}
-        for version, paths in self.ip_paths.items():
-            children = {}
-            for path in paths | {'0' * (32 if version == 4 else 128)}:
-                for i, bit in enumerate(path):
-                    children.setdefault(path[:i], set()).add(bit)
-            self.ip_branches[version] = {prefix for prefix, bits in children.items() if len(bits) == 2}
         result = copy.deepcopy(capture)
         self.fields(result)
         self.strings(result)
@@ -2072,7 +2047,8 @@ def pcie_info(record, capture):
     raw = base64.b64decode(value(config, ""))
     source = config.get("sources", [])
     limited = False
-    if len(raw) >= 16 and capture.get("cap_sys_admin") is False:
+    cap_eff = capture.get('cap_eff')
+    if len(raw) >= 16 and cap_eff is not None and not int(cap_eff, 16) & (1 << 21):
         limit = 128 if (raw[14] & 127) == 2 else 64
         limited = len(raw) == limit and config.get("reported_size", limit) > limit
     fallback = unavailable("permission_denied" if limited else
@@ -2172,6 +2148,12 @@ def iommu(links):
 def build_topology(capture):
     nodes, paths = {}, {}
     records = copy.deepcopy(capture["facts"]["records"])
+    interpret_links(records, capture["facts"])
+    for record in records:
+        if record['kind'] == 'block' and 'parent/queue/logical_block_size' in record['attributes']:
+            record['attributes']['queue/logical_block_size'] = record['attributes']['parent/queue/logical_block_size']
+        if record['kind'] == 'net' and is_wlan(record) and 'wireless_replies' in record:
+            interpret_wireless(record, record['wireless_replies'])
     for record in records:
         if record["kind"] in ("ata_port", "ata_link", "ata_device", "scsi_host", "scsi_device",
                               'sas_phy', 'sas_port', 'sas_expander'):
@@ -2828,19 +2810,22 @@ def build_topology(capture):
             node['functions'] = functions
             if len(functions) == 1 and sum(map(len, functions.values())) == len(owned):
                 node['wrapper_role'] = next(iter(functions))
-    add_dependencies(capture, ordered, edges)
+    collection_errors = list(capture['facts'].get('errors', []))
+    report = capture['facts'].get('lvm', unavailable())
+    try:
+        pvs = lvm_rows(report)
+    except ValueError as exc:
+        pvs = []
+        collection_errors.append(unavailable('read_error', report['sources'], error=str(exc)))
+    add_dependencies(capture, ordered, edges, records, pvs)
     embed_partitions(ordered, edges)
-    for node in ordered:
-        if node['kind'] in ('network_interface', 'software_network'):
-            node['routes'] = network_route_lines(node['observations'])
     return {"summary": {"pci_domains": sorted({n["address"].split(":")[0] for n in ordered if n["kind"] == "pci_root"})},
             "nodes": ordered, "edges": edges, "capture": {k: v for k, v in capture.items() if k != "facts"},
-            "collection_errors": capture["facts"].get("errors", [])}
+            "collection_errors": collection_errors}
 
 
-def add_dependencies(capture, nodes, edges):
+def add_dependencies(capture, nodes, edges, records, pvs):
     """Build shared provider-to-consumer nodes without inventing hardware parents."""
-    records = capture['facts']['records']
     blocks = {r['path']: r for r in records if r['kind'] == 'block'}
     nets = {r['path']: r for r in records if r['kind'] == 'net'}
     hardware_blocks = {name: n['id'] for n in nodes for name in n['block_devices']}
@@ -2879,11 +2864,16 @@ def add_dependencies(capture, nodes, edges):
         if role:
             edges[-1]['role'] = role
 
-    pvs = json.loads(value(capture['facts'].get('lvm', {}), '[]'))
+    report = capture['facts'].get('lvm', unavailable())
     groups, pv_nodes = {}, {}
     for row in pvs:
         if not row.get('vg_uuid') or not row.get('pv_uuid'):
             continue
+        observed = value(report['devices'].get(row['pv_name'], {}))
+        row['dev'] = ''
+        if observed and stat.S_ISBLK(observed['st_mode']):
+            device = observed['st_rdev']
+            row['dev'] = f'{os.major(device)}:{os.minor(device)}'
         vg = row['vg_uuid'].replace('-', '')
         groups[vg] = add('vg:' + row['vg_uuid'], 'volume_group', row['vg_name'])
         created[groups[vg]].setdefault('lvm_pvs', []).append(copy.deepcopy(row))
@@ -3236,7 +3226,7 @@ def format_capacity(capacity):
 
 def identification_rows(node):
     def text(item):
-        return str(item['value']) if item.get('status') == 'known' else STATUS_TEXT.get(item.get('status'), 'Unknown')
+        return str(value(item)) if item.get('status') == 'known' else STATUS_TEXT.get(item.get('status'), 'Unknown')
 
     def field(record, key):
         return text(attribute(record, key))
@@ -3308,7 +3298,7 @@ def identification_rows(node):
         for key, label in (('State', 'State'), ('Codec', 'Codec')):
             item = attribute(record, key)
             codec = text(item)
-            if key == 'Codec' and value(item) == '0' and value(attribute(record, 'UUID'), '').lower() in (
+            if key == 'Codec' and value(item) == 0 and value(attribute(record, 'UUID'), '').lower() in (
                     '0000110a-0000-1000-8000-00805f9b34fb', '0000110b-0000-1000-8000-00805f9b34fb'):
                 codec = 'SBC'
             rows.append(label + ': ' + codec)
@@ -4321,7 +4311,7 @@ def main(argv=None):
                         help="ordered USB ID database paths; first readable wins (repeatable)")
     parser.add_argument("--target", metavar="TARGET", help="capture label (default: hostname, fallback: localhost)")
     parser.add_argument("--capture", action="store_true", help="output a raw JSON capture instead of HTML")
-    parser.add_argument("--sanitize", action="store_true", help="replace device identifiers and route IPs with generic values")
+    parser.add_argument("--sanitize", action="store_true", help="replace device identifiers with generic values")
     args = parser.parse_args(argv)
     if args.replay and any(v is not None for v in (args.sysfs, args.devtmpfs, args.netns, args.system_bus, args.pci_ids, args.usb_ids)):
         parser.error("--replay cannot be combined with collection options")
@@ -4336,8 +4326,9 @@ def main(argv=None):
             if args.target is not None and args.target != capture['target']:
                 raise ValueError('--target conflicts with saved capture identity')
         else:
-            capture = collect(args.sysfs, args.pci_ids, args.usb_ids,
-                              target=args.target, devtmpfs=args.devtmpfs, netns=args.netns, system_bus=args.system_bus)
+            capture = validate_capture(collect(args.sysfs, args.pci_ids, args.usb_ids,
+                                               target=args.target, devtmpfs=args.devtmpfs,
+                                               netns=args.netns, system_bus=args.system_bus))
         if args.sanitize:
             capture = sanitize_capture(capture)
         if not args.capture:

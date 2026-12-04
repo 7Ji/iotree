@@ -1,8 +1,11 @@
 """Synthetic storage and network provider graphs and their offline interactions."""
+import base64
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -24,6 +27,20 @@ def observed(kind, name, path, **attrs):
 
 def link(record, key, target):
     record['links'][key] = io.fact(target['path'], sources=[record['path'] + '/' + key])
+
+
+def lvm_fact(rows, sources=('lvm/pvs',)):
+    devices, report = {}, []
+    for row in rows:
+        row = {'pv_name': '/dev/unavailable', 'pv_size': '0', **row}
+        number = row.pop('dev', '')
+        devices[row['pv_name']] = io.unavailable()
+        if number:
+            major, minor = map(int, number.split(':'))
+            devices[row['pv_name']] = io.fact({'st_mode': stat.S_IFBLK, 'st_rdev': os.makedev(major, minor)})
+        report.append(row)
+    document = json.dumps({'report': [{'pv': report}]}).encode()
+    return io.fact(base64.b64encode(document).decode(), sources=sources, encoding='base64', devices=devices)
 
 
 def network_capture():
@@ -195,8 +212,8 @@ collapsed.clear();relayout();checkRoutes();
                         del lv['attributes']['dm/name']
                     data = capture([lv])
                     if reported:
-                        data['facts']['lvm'] = io.fact(json.dumps([
-                            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name=expected_vg)]))
+                        data['facts']['lvm'] = lvm_fact([
+                            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name=expected_vg)])
                     view = io.build_topology(data)
                     node = next(n for n in view['nodes'] if n['kind'] == 'logical_volume')
                     group = next(n for n in view['nodes'] if n['kind'] == 'volume_group')
@@ -213,8 +230,8 @@ collapsed.clear();relayout();checkRoutes();
         lv = observed('block', 'dm-0', 'devices/virtual/block/dm-0',
                       **{'dm/name': 'other-root', 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
         data = capture([lv])
-        data['facts']['lvm'] = io.fact(json.dumps([
-            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name='pool')]))
+        data['facts']['lvm'] = lvm_fact([
+            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name='pool')])
         view = io.build_topology(data)
         node = next(n for n in view['nodes'] if n['kind'] == 'logical_volume')
         self.assertEqual(node['name'], 'other-root')
@@ -250,9 +267,9 @@ collapsed.clear();relayout();checkRoutes();
         for lv in lvs:
             link(lv, 'slave:md0', raid)
         data = capture([disk0, disk1, part, raid] + lvs)
-        data['facts']['lvm'] = io.fact(json.dumps([dict(pv_name='/dev/md0', pv_uuid='pv-id', vg_name='pool',
+        data['facts']['lvm'] = lvm_fact([dict(pv_name='/dev/md0', pv_uuid='pv-id', vg_name='pool',
                                                       vg_uuid=vg_uuid, pv_size='262144', pv_free='131072',
-                                                      vg_size='1048576.00', vg_free='65536.00', dev='9:0')]), sources=['lvm/pvs'])
+                                                      vg_size='1048576.00', vg_free='65536.00', dev='9:0')], sources=['lvm/pvs'])
         io.validate_capture(data)
         view = io.build_topology(data)
         self.assertEqual(named_pairs(view), {('disk0p2', 'md0'), ('disk1', 'md0'),
@@ -303,7 +320,7 @@ collapsed.clear();relayout();checkRoutes();
                 for missing in (False, True):
                     if missing:
                         pvs[1]['dev'] = ''
-                    data['facts']['lvm'] = io.fact(json.dumps(pvs))
+                    data['facts']['lvm'] = lvm_fact(pvs)
                     group = next(n for n in io.build_topology(data)['nodes'] if n['kind'] == 'volume_group')
                     rows = io.lvm_capacity_rows(group)
                     if sectors == ('4096', '4096') and not missing:
@@ -580,8 +597,9 @@ collapsed.clear();relayout();checkRoutes();
             self.assertEqual(io.value(records['md0']['links']['slave:disk0']), 'devices/block/disk0')
             self.assertEqual(io.value(records['tap0']['links']['master']), 'devices/virtual/net/br0')
             self.assertEqual(io.value(records['br0']['attributes']['bridge_vlan_filtering']), '1')
-            self.assertEqual(io.value(records['br0']['attributes']['net_kind']), 'bridge')
-            sector = records['disk0p1']['attributes']['queue/logical_block_size']
+            self.assertNotIn('net_kind', records['br0']['attributes'])
+            self.assertEqual(records['disk0p1']['attributes']['queue/logical_block_size']['status'], 'not_exposed')
+            sector = records['disk0p1']['attributes']['parent/queue/logical_block_size']
             self.assertEqual(io.value(sector), '4096')
             self.assertEqual(sector['sources'], ['devices/block/disk0/queue/logical_block_size'])
 
@@ -603,7 +621,9 @@ collapsed.clear();relayout();checkRoutes();
         sock.__enter__.return_value = sock
         sock.recv.side_effect = [b''.join(messages), done]
         with patch.object(io.socket, 'socket', return_value=sock):
-            self.assertEqual(io.route_links(), expected)
+            bodies = io.route_links()
+            self.assertEqual([base64.b64decode(body) for body in bodies], [msg[16:] for msg in messages])
+            self.assertEqual(io.link_data(io.message_fact(bodies, 'netlink/route/links')), expected)
         sock.send.assert_called_once()
 
     def test_lvm_absent_denied_and_invalid_reports(self):

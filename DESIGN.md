@@ -95,7 +95,12 @@ Collection, interpretation, and rendering are separate stages:
 kernel and read-only API observations -> topology and link model -> HTML
 ```
 
-Observe only kernel-exposed topology and the specified read-only queries.
+Limit collection and display to objects representable as members of `/dev` or
+`/sys`, their device attributes and capabilities, and relationships between
+those objects. The specified read-only queries may supply evidence about those
+objects even when the kernel exposes that evidence through another interface.
+Network interfaces are devices in this scope. IP address assignments and
+routing tables are outside it.
 Do not run active device probes, benchmark throughput, invent hidden hardware,
 or enumerate unrelated platform/SPI peripherals.
 
@@ -115,7 +120,7 @@ descriptors. Cache successful sysfs path resolutions within a record; each
 attribute still reports its own missing or inaccessible read.
 
 The capture envelope contains `target`, `mode`, `effective_uid`,
-`collection_account` (or null), `cap_sys_admin` (or null), UTC ISO 8601
+`collection_account` (or null), the observed `cap_eff` kernel mask (or null), UTC ISO 8601
 `captured_at`, `kernel_release`, and `facts`. Facts contain flat device
 `records`, resolved platform `ancestors`, `pcie_services`, and read `errors`.
 Records contain `kind`, kernel `name`, resolved relative `path`, raw `attributes`
@@ -123,14 +128,21 @@ and `links` as facts, and optional index aliases and ID-name hints. Binary reads
 are base64. Preserve exact bytes, read lengths, reported sizes, source paths,
 errors, and errno. Do not serialize an interpreted topology, HTML, whole ID
 database, credentials, or unrelated machine data.
-Known raw attributes and links have string values, including JSON-encoded
-query structures and base64 binary reads. Account metadata may be null and
-unavailable attributes or read-length metadata may be omitted. Collection mode
-must agree with the effective UID. Preserve saved timestamps, privilege,
+Save the evidence returned by each selected read or query, with enough source
+and ABI information to interpret it offline. Keep original bytes for file reads
+and binary protocol replies. Store UTF-8 file text verbatim and use tagged base64
+for byte sequences represented as binary. Preserve the native values of typed
+source properties. Capture may inspect evidence to select and issue bounded
+follow-up queries. Derive associations, select evidence for display, normalize
+values, and format details during interpretation. Account metadata may be null
+and unavailable attributes or read-length metadata may be omitted. Collection
+mode must agree with the effective UID. Preserve saved timestamps, privilege,
 account, aliases, names, and statuses on replay.
 
 Validate UTC timestamps, relative record paths, required attributes for each
-kind, nonnegative read lengths and sizes, and PCI base64/count consistency.
+kind, nonnegative read lengths and sizes, and the encoding and byte count
+of saved reads. Validate capture fact names and restrict network record
+attributes to the observed sysfs fields.
 Required PCI vendor/device and block-size facts are invalid when absent.
 Unavailable facts may omit `value`; known facts must contain it. Record paths
 remain resolved index targets such as `block/sda`, `nvme/nvme0`, or
@@ -279,7 +291,7 @@ Color each connected software component, treating dependency edges as
 undirected for grouping. Number groups once in deterministic identity order
 across the complete capture; search and collapse preserve those IDs. Hardware
 providers do not join independent software groups. Use each group's color for
-outlines, pale fills, and incoming logical lines. Routes, peer metadata, and
+outlines, pale fills, and incoming logical lines. Peer metadata and
 other details-only facts create no graph node or edge.
 
 Place each consumer at the leftmost position to the right of its own providers
@@ -596,7 +608,9 @@ Keep all raw network records in captures. Display virtual members only when
 they participate in a dependency component connected to a hardware-backed
 interface, following master and VLAN lower links across the whole component.
 Read-only RTM_GETLINK supplies kind, VLAN ID, bond mode, bridge VLAN filtering,
-and veth metadata. Preserve unavailable fields and fallback sysfs outcomes.
+and veth metadata. Retain reply bodies in response order with source byte
+order. Preserve query statuses and fallback sysfs reads. Interpret link fields
+and match interfaces during replay.
 
 ### Ethernet interfaces
 
@@ -614,8 +628,8 @@ bitrate as a maximum.
 
 Live collection may issue read-only nl80211 GETFAMILY, GET_INTERFACE, GET_WIPHY,
 and GET_STATION queries with a two-second deadline and bounded messages. Retain
-SSID bytes as base64, interface type, frequency, station MAC, current TX/RX
-bitrate, and band-indexed HE capability facts with netlink provenance. Only a
+the replies with netlink provenance. Decode SSID bytes, interface type,
+frequency, the station MAC, TX/RX bitrates, and band capabilities on replay. Only a
 managed/station interface can identify an `Access point` child. Draw that radio
 association as solid and label one line `TX: RATE · RX: RATE` from the host's
 perspective. Keep directions independent; a missing station result does not
@@ -631,14 +645,13 @@ and round to 100 kbit/s. Preserve width, NSS, MCS, GI, raw bytes, and sources.
 Never infer RX from TX. Later EHT/UHR capabilities remain details and do not
 become an absolute maximum.
 
-Filter GET_WIPHY to the interface's radio and merge split band/interface
-records without losing repeated attributes. Save supported interface types,
-band-indexed PHY and MCS bytes, and later capability presence as the JSON-valued
-`wlan_bands` fact. Require maps for exposed width flags; a full 12-byte HE
+During interpretation, select the interface's radio from the saved GET_WIPHY
+replies, and merge split band/interface records without losing repeated
+attributes. Require maps for exposed width flags. A full 12-byte HE
 MCS structure may include unused trailing maps, which do not advertise width.
 Capability query errors are independent of current station rates. Malformed
-attributes retain their raw string as `raw_value` on a read-error fact without
-discarding usable neighboring attributes. Validate query types, bounds, and
+attributes retain their original reply evidence without discarding usable
+neighboring attributes. Validate query types, bounds, and
 byte arrays; incomplete dumps are unavailable. Carrier zero is inactive.
 Reserve enough connection gap for the complete TX/RX label, with the wide
 rate-label gap as its minimum in initial and interactive layouts.
@@ -674,24 +687,12 @@ namespace peers by reciprocal indices. For another namespace, issue one
 bounded read-only RTM_GETLINK dump per referenced namespace with
 IFLA_TARGET_NETNSID, using at most eight workers; never enter namespaces.
 Resolve namespace IDs to names through read-only RTM_GETNSID handles in
-`--netns`. Preserve unknown peer fields and query failures.
+`--netns`. Preserve the replies and query failures from those handles.
+Determine peer names, states, and addresses during interpretation.
 
 Each on-host veth has exactly `State:`, `MAC:`, and `Peer:` body lines. An
 unreadable peer MAC displays `Unknown`; peer namespace and raw observations stay
 in details. Peer metadata creates no extra boxes, edges, or layout constraints.
-
-### Routes
-
-Collect IPv4 and IPv6 routes once per live snapshot with bounded read-only
-RTM_GETROUTE. Capture destination, gateway, preferred source, protocol, scope,
-metric, table, type, multipath nexthop weight/flags, IPv6 preference, and output
-ifindex. Exclude the local table and cloned cache entries; retain non-main table
-IDs. Routes without an output interface are not attached to a card.
-
-Routes appear only in interface details, with `ip route`-style wording and no
-graph lines, body rows, size, collapse controls, or connections. Omit repeated
-`dev NAME`. Sort IPv4 then IPv6 by table, destination, and route attributes and
-deduplicate identical lines. Preserve readable lines and raw observations.
 
 ## Bluetooth I/O
 
@@ -712,8 +713,8 @@ Codec/Configuration/State/Delay/Volume. Preserve object/property provenance
 under `dbus/org.bluez/`. Keep connected devices, transport-referenced devices,
 and identities needed for input ownership, not unrelated paired inventories.
 Validate object paths, property types, UUID/list contents, and numeric bounds.
-D-Bus references are attributes, never sysfs links. Store scalar properties
-as raw string-valued facts, using JSON for booleans/lists and decimal integers.
+D-Bus references are attributes. Store selected properties with their native
+string, boolean, integer, or array values and property provenance.
 Controller records retain resolved sysfs paths. The hardware-owner-to-controller
 association is logical.
 
@@ -768,9 +769,9 @@ abbreviate direction as `I/O`.
 
 DRM and V4L2 queries open existing nodes read-only, nonblocking, and
 close-on-exec beneath the selected devtmpfs. Verify character-device type and
-sysfs major/minor. Keep query facts as JSON-encoded scalar kernel fields with
-original provenance, such as `dev/video0/VIDIOC_QUERYCAP`, and no userspace
-pointer values. Validate shapes, types, and bounds before interpretation.
+sysfs major/minor. Preserve output buffers with query provenance, source byte
+order, and the ABI alignment needed to decode them. Clear userspace pointer
+slots. Read the fields used by the topology during interpretation.
 ENOTTY, EINVAL, and EOPNOTSUPP mean `not_exposed`. Use native ioctl encoding
 and structure alignment; an unsupported ABI stays unavailable. Queries may
 race with modesets and hotplug, so source outcomes do not imply atomic state.
@@ -871,7 +872,9 @@ Names do not establish LVM membership.
 ### LVM
 
 An optional bounded `pvs --readonly` JSON report supplies PV/VG UUIDs, names,
-and independent size/free byte facts. Preserve report values; do not calculate
+and independent size/free byte facts. Preserve the original stdout bytes and
+the selected device nodes' stat mode and device number independently of the
+report. Interpret block-device identity on replay. Do not calculate
 VG free from visible LVs or visible PVs. Configure the scan and device-mapper
 directory below the selected devtmpfs, disable udev enumeration for that scan,
 and set `DM_DEV_DIR`. Resolve PV paths inside the selected directory before
@@ -923,10 +926,7 @@ widths and separators; LVM IDs retain component lengths; NQNs use a valid
 generic UUID-based form. Preserve associations, namespace sharing, and LVM
 membership.
 
-Map route destination/source prefixes, gateways, and preferred sources by a
-deterministic binary-prefix mapping seeded by `192.0.2.1` and `2001:db8::1`.
-Preserve family, prefix lengths, equality, subnet membership, default routes,
-and unspecified addresses. Target, account, kernel names, manufacturer/model,
+Target, account, kernel names, manufacturer/model,
 firmware, interface/namespace names, SSIDs, Bluetooth names, VG/LV names,
 paths without embedded device identities,
 vendor/product IDs, indices, capacities, rates, and protocol capabilities stay
@@ -944,7 +944,7 @@ Node.js. No browser or screenshot is required.
 Coverage includes PCI class and ownership, platform wrappers, USB mass storage,
 SCSI/SAS, multiple NVMe namespaces and multipath references, SD/MMC timing and
 debugfs absence, partitions, RAID/bcache/LVM identity, Ethernet/WLAN and HE
-rates, routes, veth peers and namespaces, Bluetooth ownership/audio, DRM/V4L2/
+rates, veth peers and namespaces, Bluetooth ownership/audio, DRM/V4L2/
 ALSA direction, hot-unplug, malformed capability chains, restricted reads,
 sanitization, safe HTML, deterministic ordering, independent IOMMU groups,
 physical and logical connectors, legends, diagnostics, and interactive

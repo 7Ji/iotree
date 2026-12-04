@@ -1,6 +1,6 @@
 """Read-only multimedia queries and interpretation with synthetic kernel data."""
+import base64
 import errno
-import json
 import os
 import struct
 import unittest
@@ -11,7 +11,15 @@ from tests.test_core import capture, pci, record
 
 
 def query(data, source='dev/test/query'):
-    return io.fact(json.dumps(data), sources=[source])
+    name = next(name for name, (_, fields) in io.QUERY_FIELDS.items() if fields.keys() == data.keys())
+    size, fields = io.QUERY_FIELDS[name]
+    metadata = {'union_offset': 8} if name.startswith('v4l2_format_') else {}
+    offset = metadata.get('union_offset', 0)
+    body = bytearray(size + offset)
+    for key, (position, fmt) in fields.items():
+        struct.pack_into('<' + fmt, body, position + offset, data[key])
+    return io.fact(base64.b64encode(body).decode(), sources=[source], query=name,
+                   encoding='base64', byte_order='little', **metadata)
 
 
 class MediaTests(unittest.TestCase):
@@ -86,7 +94,7 @@ class MediaTests(unittest.TestCase):
         with patch.object(queries, 'open_device', return_value=10), patch('os.close'), patch('fcntl.ioctl', side_effect=ioctl):
             attrs = queries.display('card0', 12, io.fact('226:0'))
         self.assertEqual(calls, [0xa7, 0xa6, 0xa1])
-        self.assertEqual(json.loads(attrs['drm_connector']['value']), {'encoder_id': 7})
+        self.assertEqual(io.query_data(attrs['drm_connector']), {'encoder_id': 7})
 
     def test_video_queries_only_getters_and_correct_stream_types(self):
         queries = io.DeviceQueries([], '/selected-dev')
@@ -107,7 +115,7 @@ class MediaTests(unittest.TestCase):
         errors = []
         queries = io.DeviceQueries(errors, '/selected-dev')
         with patch('fcntl.ioctl', side_effect=OSError(errno.ENOTTY, 'unsupported')):
-            self.assertEqual(queries.query(10, 'dev/test', 'TEST', 0, bytearray(4), lambda b: {})['status'], 'not_exposed')
+            self.assertEqual(queries.query(10, 'dev/test', 'TEST', 0, bytearray(4), 'test')['status'], 'not_exposed')
         self.assertEqual(errors, [])
         with patch('os.open', side_effect=PermissionError(errno.EACCES, 'denied')) as opened:
             with self.assertRaises(PermissionError):

@@ -298,6 +298,8 @@ class CaptureTests(unittest.TestCase):
             (index / device.name).symlink_to('../../../devices/pci0000:00/' + device.name)
             (device / 'vendor').write_text('0x1234\n')
             (device / 'device').write_text('0x5678\n')
+            link_speed = b' 8.0 GT/s \xff\n'
+            (device / 'current_link_speed').write_bytes(link_speed)
             raw = bytes(range(64))
             (device / 'config').write_bytes(raw)
             ids = root / 'empty.ids'
@@ -311,7 +313,11 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(len(data['facts']['records']), 1)
         record = data['facts']['records'][0]
         self.assertEqual(record['path'], 'devices/pci0000:00/0000:00:01.0')
-        self.assertEqual(record['attributes']['vendor']['value'], '0x1234')
+        self.assertEqual(record['attributes']['vendor']['value'], '0x1234\n')
+        speed = record['attributes']['current_link_speed']
+        self.assertEqual(speed['encoding'], 'base64')
+        self.assertEqual(speed['bytes_read'], len(link_speed))
+        self.assertEqual(base64.b64decode(speed['value']), link_speed)
         config = record['attributes']['config']
         self.assertEqual(config['bytes_read'], 64)
         self.assertEqual(base64.b64decode(config['value']), raw)
