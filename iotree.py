@@ -2296,9 +2296,14 @@ def build_topology(capture):
         if parent == "system":
             parent = controller(path.rsplit("/", 1)[0], "usb_controller")
         label = " ".join(filter(None, [record["name"], value(attribute(record, 'manufacturer')), value(attribute(record, 'product')) or record.get("id_label")]))
+        root_hub = re.fullmatch(r'usb\d+', record['name']) is not None
         speed = number(attribute(record, 'speed'))
+        if root_hub and value(speed, 1) <= 0:
+            speed = unavailable('unknown', speed['sources'])
         rate = aggregate(speed, fact(1), 1e6)
-        add("usb", record["name"], path, parent, label, current_rate=rate, max_rate=unavailable(), observations=record)
+        add('usb', record['name'], path, parent, label, root_hub=root_hub,
+            current_rate=unavailable('not_applicable') if root_hub else rate,
+            max_rate=rate if root_hub else unavailable(), observations=record)
 
     for record in by_kind['usb_role']:
         parent_path = record['path'].rsplit('/', 1)[0]
@@ -2777,6 +2782,13 @@ def build_topology(capture):
         if candidates:
             node['parent'] = max(candidates)[1]
 
+    for node in nodes.values():
+        if node.get('root_hub') and node['max_rate']['status'] == 'known':
+            parent = nodes[node['parent']]
+            if (parent['kind'] in ('usb_controller', 'platform_device')
+                    and node['max_rate']['value'] > value(parent['max_rate'], 0)):
+                parent['max_rate'] = copy.deepcopy(node['max_rate'])
+
     # Parents are established before group inheritance, independently of enumeration order.
     ordered = []
     def visit(ident):
@@ -2812,7 +2824,7 @@ def build_topology(capture):
                 edge["kind"] = "physical"
             else:
                 edge["kind"] = "unresolved"
-        elif node["kind"] == "usb" and not node["name"].startswith("usb"):
+        elif node['kind'] == 'usb' and not node['root_hub']:
             edge["kind"] = "physical"
         elif (parent["kind"], node["kind"]) in (("ata_port", "scsi_device"), ("mmc_host", "mmc_card")):
             edge["kind"] = "physical"
@@ -3344,6 +3356,9 @@ def identification_rows(node):
                 rows.append(title + ': ' + content)
     if node['kind'] == 'pci':
         rows.append('Max: ' + native_rate(node, True))
+    if node.get('root_hub') or (node['kind'] in ('usb_controller', 'platform_device')
+                                and node['max_rate']['status'] == 'known'):
+        rows.append('Max: ' + format_rate(node['max_rate']))
     if node['kind'] in ('sas_phy', 'sas_port'):
         rows.extend(['Current: ' + format_rate(node['current_rate']), 'Max: ' + format_rate(node['max_rate'])])
     if node['kind'] == 'usb':

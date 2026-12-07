@@ -11,6 +11,31 @@ from tests.test_core import capture, record
 
 
 class PlatformParentTests(unittest.TestCase):
+    def test_usb_host_maximums_appear_on_native_controllers_and_root_hubs(self):
+        controller = 'devices/platform/usb-host'
+        usb2 = record('usb', 'usb1', controller + '/usb1', speed='480')
+        usb3 = record('usb', 'usb2', controller + '/usb2', speed='10000', rx_lanes='2', tx_lanes='2')
+        device = record('usb', '2-1', usb3['path'] + '/2-1', speed='5000')
+        result = subprocess.run([sys.executable, '-B', 'iotree.py', '--replay', '/dev/stdin'],
+                                input=json.dumps(capture([usb2, usb3, device])), text=True,
+                                capture_output=True, timeout=15, check=True)
+        payload = re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                            result.stdout, re.S)
+        diagram = json.loads(payload[1])
+        nodes = {node['name']: node for node in diagram['nodes']}
+        edges = {edge['child']: edge for edge in diagram['edges']}
+        for name, speed in [('usb1', 480_000_000), ('usb2', 10_000_000_000)]:
+            node = nodes[name]
+            self.assertEqual(node['max_rate']['value'], speed)
+            self.assertEqual(edges[node['id']]['current_rate']['status'], 'not_applicable')
+        self.assertEqual(nodes['usb-host']['max_rate']['value'], 10_000_000_000)
+        edge = edges[nodes['2-1']['id']]
+        self.assertEqual(edge['current_rate']['value'], 5_000_000_000)
+        self.assertEqual(edge['parent_max_rate']['value'], 10_000_000_000)
+        self.assertEqual(edge['device_max_rate']['status'], 'not_exposed')
+        self.assertEqual(result.stdout.count('>Max: 10 Gb/s</text>'), 2)
+        self.assertIn('>Max: 480 Mb/s</text>', result.stdout)
+
     def test_usb_device_controller_and_role_without_network_functions(self):
         controller = 'devices/platform/soc/usb'
         port = 'devices/platform/soc/padctl/usb2-0'

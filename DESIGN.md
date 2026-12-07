@@ -481,6 +481,10 @@ USB `speed` is aggregate Mbit/s. Preserve RX/TX lane counts in details and do
 not multiply speed by them. USB version, hub speed, and PCI controller speed do
 not establish an endpoint maximum.
 
+Show a root hub's positive `speed` as its `Max`. A native USB host controller
+shows its fastest directly owned root hub rate as `Max`. For downstream hubs
+and devices, `speed` is the negotiated rate on the physical edge.
+
 ### SCSI
 
 Preserve SCSI hosts and meaningful targets/LUNs, including empty controller
