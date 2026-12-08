@@ -1305,6 +1305,28 @@ def lvm_rows(item):
     return rows
 
 
+def dm_table(device_root, dev):
+    source = 'dmsetup/table/' + dev
+    if not shutil.which('dmsetup'):
+        return unavailable(sources=[source])
+    try:
+        control = (device_root / 'mapper/control').resolve(strict=True)
+        control.relative_to(device_root)
+        if not stat.S_ISCHR(control.stat().st_mode):
+            return unavailable(sources=[source])
+        major, minor = dev.split(':')
+        result = subprocess.run(['dmsetup', 'table', '--major', major, '--minor', minor],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3,
+                                env=dict(os.environ, DM_DEV_DIR=str(device_root)))
+        if result.returncode:
+            if b'Permission denied' in result.stderr or b'Operation not permitted' in result.stderr:
+                return unavailable('permission_denied', [source])
+            return unavailable('read_error', [source])
+        return fact(result.stdout.decode('utf-8', errors='replace'), sources=[source])
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return query_failure(exc, source)
+
+
 def lvm_report(device_root):
     source = 'lvm/pvs'
     if not shutil.which('pvs'):
@@ -1458,6 +1480,9 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                         record['links'][key] = fs.resolved(alias + '/' + key)
                 for key in keys:
                     record['attributes'][key] = fs.read(alias + '/' + key)
+                dev = value(attribute(record, 'dev'), '')
+                if live_devices and 'dm' in block_entries and re.fullmatch(r'[0-9]+:[0-9]+', dev):
+                    record['attributes']['dm/table'] = dm_table(device_root, dev)
                 sector = record['attributes']['queue/logical_block_size']
                 if sector['status'] == 'not_exposed' and value(attribute(record, 'partition')) is not None:
                     record['attributes']['parent/queue/logical_block_size'] = fs.read(path.rsplit('/', 1)[0] + '/queue/logical_block_size')
@@ -1772,7 +1797,7 @@ class CaptureSanitizer:
     bluez_mac = re.compile(r'dev_((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})')
     uuid = re.compile(r'(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])')
     named = {'name', 'Name', 'Alias', 'manufacturer', 'product', 'model', 'firmware_rev',
-             'firmware', 'id_label', 'dm/name', 'vg_name', 'pv_name', 'peer_name',
+             'firmware', 'id_label', 'dm/name', 'dm/table', 'vg_name', 'pv_name', 'peer_name',
              'peer_namespace', 'wlan_ssid', 'target', 'collection_account', 'kernel_release',
              'UUID', 'UUIDs', 'Configuration'}
     text_fields = {'phys', 'serial', 'uniq', 'uevent', 'address', 'peer_address', 'wlan_peer',
@@ -3031,8 +3056,8 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         level = value(attribute(record, 'md/level'))
         partition = value(attribute(record, 'partition'))
         kind = ('bcache_device' if is_bcache(record) else 'raid_array' if level else 'partition' if partition else
-                'mapped_block' if value(attribute(record, 'dm/uuid')) else 'software_block')
-        add(ident, kind, value(attribute(record, 'dm/name'), record['name']), record)
+                'mapped_block' if 'dm/name' in record['attributes'] else 'software_block')
+        add(ident, kind, value(attribute(record, 'dm/name')) or record['name'], record)
         expanding.add(path)
         if partition:
             connect(block(path.rsplit('/', 1)[0]), ident)
@@ -3052,7 +3077,7 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         return ident
 
     for path, record in sorted(blocks.items()):
-        if (is_bcache(record) or value(attribute(record, 'md/level')) or value(attribute(record, 'dm/uuid'))
+        if (is_bcache(record) or value(attribute(record, 'md/level')) or 'dm/name' in record['attributes']
                 or value(attribute(record, 'partition'))):
             block(path)
         pv = pv_nodes.get(value(attribute(record, 'dev')))
@@ -3542,11 +3567,22 @@ def lvm_capacity_rows(node):
     return rows
 
 
+DM_TABLE_CHAR_WIDTH = 6
+
+
+def dm_table_lines(node):
+    table = value(attribute(node.get('observations', {}), 'dm/table'), '')
+    wrapper = textwrap.TextWrapper(width=76, initial_indent='• ', subsequent_indent='  ',
+                                   break_on_hyphens=False)
+    return [line for row in table.splitlines() for line in wrapper.wrap(row)]
+
+
 def device_width(node):
     widths = [math.ceil(len(row['text']) * 5.6 + (52 if row.get('has_dependents') else 32)) for row in node.get('partition_rows', [])]
     widths.extend(math.ceil(len(block_capacity_line(r)) * 5.6 + 32)
                   for r in node.get('block_observations', []))
     widths.extend(math.ceil(len(row) * 5.6 + 32) for row in lvm_capacity_rows(node))
+    widths.extend(len(line) * DM_TABLE_CHAR_WIDTH + 28 for line in dm_table_lines(node))
     return max([CARD_WIDTH] + widths)
 
 
@@ -3566,6 +3602,9 @@ def device_content(node):
             y += 16
     elif len(parts) > 1:
         rows.append({'kind': 'block-summary', 'text': ' · '.join('/dev/' + part for part in parts[1:]), 'y': y})
+        y += 14
+    for line in dm_table_lines(node):
+        rows.append({'kind': 'dm-table', 'text': line, 'y': y})
         y += 14
     for detail in identification_rows(node):
         if node.get('block_observations') and detail.startswith('Size: '):
@@ -4199,6 +4238,7 @@ button,input{font:inherit}button{cursor:pointer}.warning{background:#fff2c8;padd
 dialog{max-width:min(620px,calc(100vw - 64px));max-height:80dvh;overflow:auto;border:1px solid #94a3b8;border-radius:8px;padding:18px;color:inherit}dialog::backdrop{background:#0004}
 #viewport{flex:1;min-height:0;overflow:auto;border:1px solid #cbd5e1;background:#fafcfe;cursor:grab}
 #diagram{display:block;max-width:none}svg text{font-family:system-ui,sans-serif}.device-node{cursor:pointer;outline:none}
+svg text.dm-table{font-family:monospace}
 .device-node:focus>.device-shape{stroke-width:3}.device-shape{stroke-width:1.5}.toggle{cursor:pointer}.edge{pointer-events:none}
 .edge-label{font-size:10px;fill:#475569}
 .frame-label{font-size:12px;font-weight:600}
@@ -4542,9 +4582,12 @@ def render_html(view):
             detail = row['text']
             summary = row['kind'] == 'summary'
             color = (outline if node.get('software') else speed_color(node['current_rate'])) if summary else '#475569'
-            display = detail if summary or row['kind'] in ('block-summary', 'partition-summary', 'lvm-capacity') else textwrap.shorten(detail, width=51, placeholder='…')
+            table = row['kind'] == 'dm-table'
+            display = detail if summary or table or row['kind'] in ('block-summary', 'partition-summary', 'lvm-capacity') else textwrap.shorten(detail, width=51, placeholder='…')
             row_x = 6 if node.get('embedded_in') else 14
-            out.append('<text class="' + row['kind'] + '" x="' + str(row_x) + '" y="' + str(row['y']) + '" font-size="' + ('12' if summary else '10') + '" fill="' + color + '"><title>' + esc(detail) + '</title>' + esc(display) + '</text>')
+            table_style = (f' xml:space="preserve" textLength="{len(detail) * DM_TABLE_CHAR_WIDTH}"'
+                           ' lengthAdjust="spacingAndGlyphs"' if table else '')
+            out.append('<text class="' + row['kind'] + '" x="' + str(row_x) + '" y="' + str(row['y']) + '" font-size="' + ('12' if summary else '10') + '" fill="' + color + '"' + table_style + '><title>' + esc(detail) + '</title>' + esc(display) + '</text>')
         if node['id'] in children:
             compact = bool(node.get('embedded_in'))
             cx, cy, radius = w - (11 if compact else 15), 11 if compact else 15, 7 if compact else 10

@@ -893,9 +893,17 @@ No bcache utility, metadata write, or activation is used.
 
 ### Device mapper
 
-Collect block device numbers, DM names, UUIDs, and slave links. A non-LVM
-device-mapper device remains a virtual block consumer of its exposed slaves.
-Names do not establish LVM membership.
+Collect block device numbers, DM names, UUIDs, and slave links. The sysfs DM
+directory identifies a mapper even when its UUID is empty. A non-LVM mapper
+remains a virtual block consumer of its exposed slaves. Names do not establish
+LVM membership.
+
+For a live device mount with a device-mapper control node, optionally read the
+active table with a bounded `dmsetup table` query addressed by major and minor.
+Record the command's complete table output with its default key masking.
+Show each captured row in the card body with a `• ` prefix. Wrap long rows
+without truncation and indent their continuations by two spaces. Use the same
+monospaced character advance for display and card sizing.
 
 ### LVM
 

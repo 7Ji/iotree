@@ -209,6 +209,26 @@ collapsed.clear();relayout();checkRoutes();
                 self.assertEqual(named_pairs(view), {('disk0', 'pool'), ('pool', 'root')})
                 self.assertFalse(any(n['kind'] == 'physical_volume' for n in view['nodes']))
 
+    def test_device_mapper_with_empty_uuid_on_replay(self):
+        origin = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024')
+        cow = observed('block', 'disk1', 'devices/controller/block/disk1', size='1024')
+        snapshot = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='1024',
+                            **{'dm/name': 'snapshot', 'dm/uuid': '',
+                               'dm/table': '0 1024 snapshot 8:0 8:16 P 8'})
+        for device in (origin, cow):
+            link(snapshot, 'slave:' + device['name'], device)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'capture.json'
+            path.write_text(json.dumps(capture([origin, cow, snapshot])), encoding='utf-8')
+            result = subprocess.run([sys.executable, '-B', str(Path(io.__file__).resolve()),
+                                     '--replay', str(path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('<title>Device mapper: snapshot</title>', result.stdout)
+        self.assertIn('</title>• 0 1024 snapshot 8:0 8:16 P 8</text>', result.stdout)
+        view = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                                    result.stdout, re.S)[1])
+        self.assertEqual(named_pairs(view), {('disk0', 'snapshot'), ('disk1', 'snapshot')})
+
     def test_lvm_names_decode_vg_and_lv_components_and_preserve_raw_observations(self):
         for reported in (False, True):
             for dm_name, expected_vg, expected_lv in (
@@ -725,7 +745,8 @@ collapsed.clear();relayout();checkRoutes();
         part = observed('block', 'disk0p1', disk['path'] + '/disk0p1', partition='1', start='2048', size='16384')
         leaf = observed('block', 'disk0p2', disk['path'] + '/disk0p2', partition='2', start='18432', size='8192')
         raid = observed('block', 'md0', 'devices/virtual/block/md0', size='16384', **{'md/level': 'raid1'})
-        dm = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='16384', **{'dm/uuid': 'crypt-id'})
+        dm = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='16384',
+                      **{'dm/name': 'encrypted', 'dm/uuid': 'crypt-id'})
         link(raid, 'slave:disk0p1', part)
         link(dm, 'slave:disk0', disk)
         view = io.build_topology(capture([disk, part, leaf, raid, dm]))
