@@ -8,6 +8,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -132,28 +133,39 @@ document.getElementById('search').value='';collapsed.clear();relayout();check();
                 volumes.append(lv)
         data = capture([disk] + volumes)
         data['facts']['lvm'] = io.unavailable('permission_denied', ['lvm/pvs'])
-        view = io.build_topology(data)
-        positions = io.diagram_layout(view)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'capture.json'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            result = subprocess.run([sys.executable, '-B', str(Path(io.__file__).resolve()),
+                                     '--replay', str(path)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = result.stdout
+        view = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                                    document, re.S)[1])
         groups = [n for n in view['nodes'] if n['kind'] == 'volume_group']
         self.assertEqual({n['name'] for n in groups}, {'pool-fast', 'other'})
-        document = io.render_html(view)
+        positions = {ident: (float(x), float(y)) for ident, x, y in
+                     re.findall(r'data-node-id="([^"]+)"[^>]*transform="translate\((\S+) (\S+?)\)"', document)}
+        paths = dict(re.findall(r'data-edge-id="(\d+)"[^>]*>\s*<path class="link-stroke" d="([^"]+)"', document))
         colors = dict(re.findall(r'data-node-id="([^"]+)"[^>]*><title>.*?</title>\s*<(?:rect|polygon)[^>]*stroke="([^"]+)"',
                                  document))
         self.assertNotEqual(colors[groups[0]['id']], colors[groups[1]['id']])
+        trunks = set()
         for group in groups:
-            branches = [e for e in view['edges'] if e['parent'] == group['id']]
+            branches = {str(i): e['child'] for i, e in enumerate(view['edges']) if e['parent'] == group['id']}
             self.assertEqual(len(branches), 3)
             names = {n['id']: n['name'] for n in view['nodes']}
-            visual = sorted((e['child'] for e in branches), key=lambda ident: positions[ident]['y'])
+            visual = sorted(branches.values(), key=lambda ident: positions[ident][1])
             self.assertEqual(visual, sorted(visual, key=lambda ident: io.natural(names[ident])))
-            self.assertEqual(len({positions[e['child']]['x'] for e in branches}), 1)
-            paths = [io.dependency_geometry(e, positions, view['edges']) for e in branches]
-            self.assertEqual(len({p['points'][1][0] for p in paths}), 1)
-            self.assertTrue(all(colors[e['child']] == colors[group['id']] for e in branches))
+            self.assertEqual(len({positions[child][0] for child in branches.values()}), 1)
+            bends = {float(re.search(r'H([\d.]+)', paths[index])[1]) for index in branches}
+            self.assertEqual(len(bends), 1)
+            trunks.update(bends)
+            self.assertTrue(all(colors[child] == colors[group['id']] for child in branches.values()))
+        self.assertEqual(len(trunks), len(groups))
         if shutil.which('node'):
-            payload = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
-                                           document, re.S)[1])
-            expected = {str(index): io.dependency_geometry(e, positions, view['edges'])['paths'][0]
+            script = re.search(r'<script>(.*?)</script></body>', document, re.S)[1]
+            expected = {str(index): paths[str(index)]
                         for index, e in enumerate(view['edges']) if e['kind'] == 'dependency'}
             checks = r"""
 const normalize=path=>path.replace(/-?\d+(?:\.\d+)?/g,x=>String(Number(x)));
@@ -163,7 +175,7 @@ for(const e of data.edges.filter(e=>e.parent===group.id))assert.equal(nodeElemen
 collapsed.clear();relayout();checkRoutes();
 """
             result = subprocess.run(['node', str(Path(__file__).with_name('ui_harness.js'))],
-                                    input=json.dumps(dict(data=payload, script=io.JS, graphChecks=checks, expected=expected)),
+                                    input=json.dumps(dict(data=view, script=script, graphChecks=checks, expected=expected)),
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
 

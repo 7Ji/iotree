@@ -3144,6 +3144,9 @@ def place_partition_rows(node, positions, retained=None, collapsed=()):
     return placed
 
 
+PV_CLEARANCE = 32
+
+
 def dependency_positions(nodes, edges, positions, heights, margin, width, gap, row_gap,
                          retained=None, collapsed=(), titles=()):
     incoming = {}
@@ -3172,6 +3175,9 @@ def dependency_positions(nodes, edges, positions, heights, margin, width, gap, r
                                   if e['child'] in consumers and e['parent'] in positions})
             x = (max([margin - gap] + [positions[p]['x'] + positions[p]['width'] for p in visible]) + gap
                  if parents else max([margin] + [positions[p]['x'] for p in visible]))
+            if parents and pending[ident]['kind'] == 'physical_volume':
+                blocks = [positions[by_id[p].get('embedded_in', p)] for p in visible]
+                x = max([margin] + [p['x'] + max(width + gap, p['width'] + PV_CLEARANCE) for p in blocks])
             target = (sum(positions[p]['y'] + positions[p]['height'] / 2 for p in visible)
                       / len(visible) - heights[ident] / 2) if visible else margin
             layer.append((target, ident, x))
@@ -3623,18 +3629,55 @@ def edge_geometry(parent, child):
             "start": [sx, sy], "end": [tx, ty]}
 
 
-def dependency_geometry(edge, positions, edges):
+def volume_group_trunks(nodes, edges, positions):
+    trunks = {}
+    for edge in edges:
+        parent, child = edge['parent'], edge['child']
+        if (edge['kind'] == 'dependency' and parent in positions and child in positions
+                and nodes[parent]['kind'] == 'volume_group'
+                and nodes[child]['kind'] == 'logical_volume'):
+            p, q = positions[parent], positions[child]
+            left, source_y = p['x'] + p['width'] + 16, p['y'] + p['height'] / 2
+            target_y = q['y'] + q['height'] / 2
+            trunk = trunks.setdefault(parent, dict(left=left, right=q['x'] - 16,
+                                                   source_y=source_y, targets=[]))
+            trunk['right'] = min(trunk['right'], q['x'] - 16)
+            trunk['targets'].append(target_y)
+
+    bends = {}
+    remaining = sorted((parent for parent in trunks if trunks[parent]['left'] < trunks[parent]['right']),
+                       key=lambda parent: (trunks[parent]['right'], parent))
+
+    def vertical_order(parent):
+        trunk = trunks[parent]
+        center = (min(trunk['targets']) + max(trunk['targets'])) / 2
+        source_y = trunk['source_y']
+        return (source_y if center < source_y else -source_y), parent
+
+    while remaining:
+        # Group trunks with a common interval, including staggered columns.
+        right = trunks[remaining[0]]['right']
+        peers = [parent for parent in remaining if trunks[parent]['left'] < right]
+        left = max(trunks[parent]['left'] for parent in peers)
+        for rank, parent in enumerate(sorted(peers, key=vertical_order), 1):
+            bends[parent] = left + (right - left) * rank / (len(peers) + 1)
+        remaining = [parent for parent in remaining if parent not in bends]
+    return bends
+
+
+def dependency_geometry(edge, positions, edges, bend=None):
     parent, child = positions[edge['parent']], positions[edge['child']]
     sx, sy = parent['x'] + parent['width'], parent['y'] + parent['height'] / 2
     tx, ty = child['x'], child['y'] + child['height'] / 2
-    families = {}
-    for item in edges:
-        if item['kind'] == 'dependency':
-            families.setdefault(item['child'], set()).add(item['parent'])
-    signature = {ident: tuple(sorted(providers)) for ident, providers in families.items()}
-    peers = sorted({signature[ident] for ident in signature
-                    if ident in positions and positions[ident]['x'] == tx})
-    bend = tx - 16 - 56 * (peers.index(signature[edge['child']]) + 1) / (len(peers) + 1)
+    if bend is None:
+        families = {}
+        for item in edges:
+            if item['kind'] == 'dependency':
+                families.setdefault(item['child'], set()).add(item['parent'])
+        signature = {ident: tuple(sorted(providers)) for ident, providers in families.items()}
+        peers = sorted({signature[ident] for ident in signature
+                        if ident in positions and positions[ident]['x'] == tx})
+        bend = tx - 16 - 56 * (peers.index(signature[edge['child']]) + 1) / (len(peers) + 1)
     obstacles = [p for ident, p in positions.items()
                  if ident not in (edge['parent'], edge['child'], edge.get('parent_container'))]
     endpoints = [parent, child]
@@ -4114,12 +4157,41 @@ function enclosureBounds(positions,frames){
  b.y=Math.min(b.y,b.titleY-16);b.height=bottom-b.y;b.titleX=b.x+9;b.titleY=b.y+16;}
  return frameBounds;
 }
-function dependencyPath(edge,positions){
+function volumeGroupTrunks(positions,searching){
+ const trunks=new Map(),bends=new Map();
+ for(const {kind,parent,child} of data.edges){
+  const p=positions.get(parent),q=positions.get(child);
+  if(kind!=='dependency'||!p||!q||(!searching&&collapsed.has(parent))
+     ||byId.get(parent).kind!=='volume_group'||byId.get(child).kind!=='logical_volume')continue;
+  if(!trunks.has(parent))trunks.set(parent,{parent,left:p.x+p.width+16,right:q.x-16,sourceY:p.y+p.height/2,targets:[]});
+  const trunk=trunks.get(parent);
+  trunk.right=Math.min(trunk.right,q.x-16);
+  trunk.targets.push(q.y+q.height/2);
+ }
+ const byParent=(a,b)=>a.parent<b.parent?-1:a.parent>b.parent?1:0;
+ function verticalOrder({sourceY,targets}){
+  const center=(Math.min(...targets)+Math.max(...targets))/2;
+  return center<sourceY?sourceY:-sourceY;
+ }
+ let remaining=[...trunks.values()].filter(t=>t.left<t.right).sort((a,b)=>a.right-b.right||byParent(a,b));
+ while(remaining.length){
+  const {right}=remaining[0],peers=remaining.filter(t=>t.left<right);
+  const left=Math.max(...peers.map(t=>t.left));
+  peers.sort((a,b)=>verticalOrder(a)-verticalOrder(b)||byParent(a,b));
+  for(const [index,trunk] of peers.entries())bends.set(trunk.parent,left+(right-left)*(index+1)/(peers.length+1));
+  remaining=remaining.filter(t=>!bends.has(t.parent));
+ }
+ return bends;
+}
+function dependencyPath(edge,positions,bend){
  const p=positions.get(edge.parent),q=positions.get(edge.child),sx=p.x+p.width,sy=p.y+p.height/2,tx=q.x,ty=q.y+q.height/2;
+ if(bend===undefined){
  const families=new Map();for(const e of data.edges)if(e.kind==='dependency'){if(!families.has(e.child))families.set(e.child,new Set());families.get(e.child).add(e.parent);}
  const signature=new Map([...families].map(([id,providers])=>[id,JSON.stringify([...providers].sort())]));
  const peers=[...new Set([...signature].filter(([id])=>positions.has(id)&&positions.get(id).x===tx).map(([id,key])=>key))].sort((a,b)=>{const x=JSON.parse(a),y=JSON.parse(b);for(let i=0;i<Math.min(x.length,y.length);i++){if(x[i]!==y[i])return x[i]<y[i]?-1:1;}return x.length-y.length;});
- const bend=tx-16-56*(peers.indexOf(signature.get(edge.child))+1)/(peers.length+1),obstacles=[...positions.entries()].filter(([id,p])=>id!==edge.parent&&id!==edge.child&&id!==edge.parent_container).map(([id,p])=>p),endpoints=[p,q];
+ bend=tx-16-56*(peers.indexOf(signature.get(edge.child))+1)/(peers.length+1);
+ }
+ const obstacles=[...positions.entries()].filter(([id,p])=>id!==edge.parent&&id!==edge.child&&id!==edge.parent_container).map(([id,p])=>p),endpoints=[p,q];
  const segmentHits=new Map(),boxes=[...obstacles,...endpoints].map(box=>{const pad=endpoints.includes(box)?0:8;return [box.x-pad,box.x+box.width+pad,box.y-pad,box.y+box.height+pad];});
  function score(points){let hits=0,length=0;for(let i=1;i<points.length;i++){const [ax,ay]=points[i-1],[bx,by]=points[i],key=[Math.min(ax,bx),Math.min(ay,by),Math.max(ax,bx),Math.max(ay,by)].join(',');length+=Math.abs(ax-bx)+Math.abs(ay-by);if(!segmentHits.has(key)){let count=0;for(const [left,right,top,bottom] of boxes){if((ay===by&&top<ay&&ay<bottom&&Math.max(ax,bx)>left&&Math.min(ax,bx)<right)||(ax===bx&&left<ax&&ax<right&&Math.max(ay,by)>top&&Math.min(ay,by)<bottom))count++;}segmentHits.set(key,count);}hits+=segmentHits.get(key);}return [hits,length];}
  const direct=[[sx,sy],[bend,sy],[bend,ty],[tx,ty]];let points=direct;
@@ -4166,6 +4238,10 @@ function relayout(){
   for(const id of ready){const parents=incoming.get(id)||[];let visible=parents.filter(p=>positions.has(p)&&(query||!collapsed.has(p)));if(parents.length&&!visible.length)continue;
    if(!parents.length){const consumers=new Set(data.edges.filter(e=>e.kind==='dependency'&&e.parent===id).map(e=>e.child));visible=[...new Set(data.edges.filter(e=>consumers.has(e.child)&&positions.has(e.parent)).map(e=>e.parent))].sort();}
    let x=parents.length?Math.max(c.margin-c.dependencyGap,...visible.map(p=>positions.get(p).x+positions.get(p).width))+c.dependencyGap:Math.max(c.margin,...visible.map(p=>positions.get(p).x));
+   if(parents.length&&byId.get(id).kind==='physical_volume'){
+    const blocks=visible.map(p=>positions.get(byId.get(p).embedded_in||p));
+    x=Math.max(c.margin,...blocks.map(p=>p.x+Math.max(c.width+c.dependencyGap,p.width+c.pvClearance)));
+   }
    const target=visible.length?visible.reduce((v,p)=>v+positions.get(p).y+positions.get(p).height/2,0)/visible.length-nodeHeight(id,retained,collapsed)/2:c.margin;layer.push({id,x,target});}
   const families=new Map();for(const item of layer){const providers=[...(incoming.get(item.id)||[])].sort(),key=JSON.stringify([item.x,providers.length?providers:[item.id]]);if(!families.has(key))families.set(key,[]);families.get(key).push(item.id);}
   layer.sort((a,b)=>a.target-b.target||(a.id<b.id?-1:a.id>b.id?1:0));
@@ -4190,9 +4266,11 @@ function relayout(){
  else if(e.dataset.shape==='hexagon')shape.setAttribute('points','0,'+(h/2)+' 12,0 '+(w-12)+',0 '+w+','+(h/2)+' '+(w-12)+','+h+' 12,'+h);
  else shape.setAttribute('height',h);
  const toggle=e.querySelector('.toggle');if(toggle){const open=!!query||!collapsed.has(id);toggle.setAttribute('aria-expanded',String(open));toggle.querySelector('text').textContent=open?'−':'+';}}
+ const trunks=volumeGroupTrunks(positions,!!query);
  for(const [index,edge] of data.edges.entries()){const e=edgeElements[index],p=positions.get(edge.parent),q=positions.get(edge.child);if(edge.kind==='containment'){e.style.display='none';continue;}const shown=p&&q&&(query||!collapsed.has(edge.parent));e.style.display=shown?'':'none';if(!shown)continue;
  const sx=p.x+p.width,sy=p.y+p.height/2,tx=q.x,ty=q.y+q.height/2,bend=sx+Math.min(24,(tx-sx)/3);
- e.querySelector('.link-stroke').setAttribute('d',edge.kind==='dependency'?dependencyPath(edge,positions):'M'+sx+' '+sy+'H'+bend+'V'+ty+'H'+tx);
+ const trunk=byId.get(edge.child).kind==='logical_volume'?trunks.get(edge.parent):undefined;
+ e.querySelector('.link-stroke').setAttribute('d',edge.kind==='dependency'?dependencyPath(edge,positions,trunk):'M'+sx+' '+sy+'H'+bend+'V'+ty+'H'+tx);
  const label=e.querySelector('.edge-label');label.setAttribute('transform','translate('+(bend+8)+' '+(ty-10)+')');}
  const frameBounds=enclosureBounds(positions,data.frames);
  for(const frame of data.frames){const e=document.getElementById(frame.id),title=e.querySelector('text'),b=frameBounds.get(frame.id);e.style.display=b?'':'none';if(!b)continue;
@@ -4300,10 +4378,12 @@ def render_html(view):
         out.append('<g id="' + frame["id"] + '" class="enclosure" data-group-kind="' + frame["kind"] + '"><rect x="' + str(b["x"]) + '" y="' + str(b["y"]) + '" width="' + str(b["width"]) + '" height="' + str(b["height"]) + '" rx="12" fill="' + frame["color"] + '" fill-opacity="0.035" stroke="' + frame["color"] + '" stroke-width="1.5"/><text class="frame-label" x="' + str(b['title_x']) + '" y="' + str(b['title_y']) + '" fill="' + frame['color'] + '">' + esc(frame['label']) + '</text></g>')
     out.append('</g><g class="connections">')
     virtual_edges = []
+    trunks = volume_group_trunks(nodes, view['edges'], positions)
     for edge_index, edge in enumerate(view["edges"]):
         edge_start = len(out)
         parent, child = nodes[edge["parent"]], nodes[edge["child"]]
-        geometry = (dependency_geometry(edge, positions, view['edges']) if edge['kind'] == 'dependency'
+        trunk = trunks.get(parent['id']) if child['kind'] == 'logical_volume' else None
+        geometry = (dependency_geometry(edge, positions, view['edges'], trunk) if edge['kind'] == 'dependency'
                     else edge_geometry(positions[parent['id']], positions[child['id']]))
         out.append('<g class="edge" data-edge-id="' + str(edge_index) + '" data-parent="' + esc(parent["id"]) + '" data-child="' + esc(child["id"]) + '" data-edge-kind="' + edge["kind"] + '"' + (' style="display:none"' if edge['kind'] == 'containment' else '') + '>')
         dashed = ' stroke-dasharray="2 4"' if edge['kind'] != 'physical' else ''
@@ -4377,7 +4457,8 @@ def render_html(view):
                'hardwareFrames': diagram_groups({'nodes': [n for n in view['nodes'] if not n.get('software')]}, positions),
                'hardwarePositions': {n['id']: positions[n['id']] for n in view['nodes'] if not n.get('software')}, 'diagnostics': diagnostics, 'diagnosticTargets': detail_targets,
                'constants': {'width': CARD_WIDTH, 'height': CARD_HEIGHT, 'gap': COLUMN_GAP,
-                             'rowGap': ROW_GAP, 'margin': DIAGRAM_MARGIN, 'dependencyGap': DEPENDENCY_GAP}}
+                             'rowGap': ROW_GAP, 'margin': DIAGRAM_MARGIN, 'dependencyGap': DEPENDENCY_GAP,
+                             'pvClearance': PV_CLEARANCE}}
     serialized = json.dumps(payload, ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
     out.append('<script id="diagram-data" type="application/json">' + serialized + '</script><script>' + JS + '</script></body></html>')
     return '\n'.join(out)

@@ -305,6 +305,11 @@ without moving hardware. Orphan sources anchor alongside their peers.
 Extend a shared domain frame to contain its software members; proximity to
 another frame never establishes membership.
 Independent joins use separate lanes; a split does not need a lane per consumer.
+Volume groups whose logical-volume links share a horizontal gap use separate
+trunks within that gap. Order downward trunks from right to left as their
+source centers descend, and upward trunks from left to right. Use the center
+of the visible logical-volume stack to choose its direction. Recompute the
+trunks from the visible links after search, collapse, and expansion.
 Draw dependency lines above card fills without intercepting pointer events.
 A shared consumer remains visible while any provider is visible and expanded.
 Search retains matches, upstream providers, and hardware ancestors; orphan
@@ -911,6 +916,11 @@ not establish identity. Keep the full DM name and raw UUID in details. An
 unavailable DM name leaves the kernel name and, without a report, an unknown VG.
 When no report describes a shared VG, connect observed external slaves without
 inventing PV identity, capacity, or allocation data.
+
+Align PV cards supplied by block cards in the same column, including
+partition-backed PVs. Start the PV column one nominal card width and one
+dependency gap from the block column. Keep at least 32px between each PV
+and the right edge of its supplying block card.
 
 PV and VG cards show `Size:` and `Free:` from the report. For a PV, append
 `= sectors * sector_size` when its logical sector size is known and division is
