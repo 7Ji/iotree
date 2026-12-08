@@ -1881,9 +1881,12 @@ class CaptureSanitizer:
 
     def replace_report_identifiers(self, document, rows):
         identifiers = {row[key] for row in rows for key in ('pv_uuid', 'vg_uuid') if row[key]}
-        return re.sub(r'"(?:[^"\\]|\\.)*"', lambda match: (
-            json.dumps(self.copies[decoded]) if (decoded := json.loads(match[0])) in identifiers
-            else match[0]), document)
+
+        def replace(match):
+            decoded = json.loads(match[0])
+            return json.dumps(self.copies[decoded]) if decoded in identifiers else match[0]
+
+        return re.sub(r'"(?:[^"\\]|\\.)*"', replace, document)
 
     def message_fields(self, item, transform):
         if item['status'] != 'known':
