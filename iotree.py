@@ -2960,26 +2960,58 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         if row.get('dev'):
             pv_nodes[row['dev']] = (row, groups[vg])
     reported_groups = set(groups)
-    lvs, lv_groups = {}, {}
+    lvm_mappings, vg_names, lv_paths = {}, {}, {}
+    thin_pools, missing = {}, set()
+    lv_layers = ('', 'pool', 'tpool')
+    reserved = re.compile(r'_(?:cdata|cmeta|corig|imeta|iorig|mimage|mlog|pmspare|rimage|rmeta|tdata|tmeta|vdata|vorigin|wcorig)')
+    dm_component = r'(?:[a-zA-Z0-9+._]|--)+'
+    dm_name_pattern = re.compile(f'({dm_component})-({dm_component})')
     for path, record in blocks.items():
         uuid = value(attribute(record, 'dm/uuid'), '')
-        match = re.fullmatch(r'LVM-([A-Za-z0-9]{32})([A-Za-z0-9]{32})(?:-.+)?', uuid)
+        match = re.fullmatch(r'LVM-([A-Za-z0-9]{32})([A-Za-z0-9]{32})(?:-(.+))?', uuid)
         if not match:
             continue
-        vg = match[1]
-        # A doubled hyphen escapes a literal hyphen in a DM component.
+        vg, lv, layer = match.groups(default='')
         dm_name = value(attribute(record, 'dm/name'), '')
-        name = dm_name or record['name']
-        components = re.fullmatch(r'((?:[^-]|--)+)-((?:[^-]|--)+)', dm_name)
+        base_name = dm_name
+        components = dm_name_pattern.fullmatch(base_name)
+        if not components and layer:
+            base_name = remove_suffix(dm_name, '-' + layer)
+            components = dm_name_pattern.fullmatch(base_name)
+        vg_name, lv_name = (tuple(part.replace('--', '-') for part in components.groups())
+                            if components else ('', ''))
+        if vg_name:
+            vg_names.setdefault(vg, (vg_name, attribute(record, 'dm/name')))
+        lvm_mappings[path] = (vg, lv, vg_name, lv_name, dm_name[len(base_name):])
+        if layer == 'tpool':
+            thin_pools[vg, lv] = path
+        if re.fullmatch(r'missing_[0-9]+_[0-9]+', layer):
+            missing.add(path)
+        if layer in lv_layers and not reserved.search(lv_name):
+            rank = lv_layers.index(layer)
+            if (rank, path) < lv_paths.get((vg, lv), (len(lv_layers), '')):
+                lv_paths[vg, lv] = (rank, path)
+
+    lvm_nodes = {}
+    for path, (vg, lv, vg_name, lv_name, name_suffix) in lvm_mappings.items():
+        record = blocks[path]
         if vg not in groups:
-            vg_name = components[1].replace('--', '-') if components else 'Unknown VG'
-            groups[vg] = add('vg:' + vg, 'volume_group', vg_name)
-            created[groups[vg]]['lvm_vg'] = {'vg_uuid': vg, 'name_source': attribute(record, 'dm/name')}
-        lv_name = (components[2].replace('--', '-')
-                   if components and components[1].replace('--', '-') == created[groups[vg]]['name'] else name)
-        ident = add('lv:' + uuid[4:], 'logical_volume', lv_name, record)
-        lvs[path], lv_groups[path] = ident, vg
-        connect(groups[vg], ident)
+            group_name, name_source = vg_names.get(vg, ('Unknown VG', attribute(record, 'dm/name')))
+            groups[vg] = add('vg:' + vg, 'volume_group', group_name)
+            created[groups[vg]]['lvm_vg'] = {'vg_uuid': vg, 'name_source': name_source}
+        visible = lv_paths.get((vg, lv), (None, None))[1] == path
+        name = value(attribute(record, 'dm/name')) or record['name']
+        if lv_name and vg_name == created[groups[vg]]['name']:
+            name = lv_name if visible else lv_name + name_suffix
+        ident = 'lv:' + vg + lv if visible else 'stack:' + path
+        lvm_nodes[path] = add(ident, 'logical_volume' if visible else 'mapped_block', name, record)
+        if path in missing:
+            created[ident]['missing_extent'] = True
+        if visible and (vg, lv) in thin_pools:
+            created[ident]['thin_pool'] = True
+
+    thin_pool_providers = {path: lvm_nodes[lv_paths[identity][1]]
+                           for identity, path in thin_pools.items() if identity in lv_paths}
 
     def is_bcache(record):
         return (record['path'].startswith('devices/virtual/block/')
@@ -2989,8 +3021,8 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         record = blocks.get(path)
         if not record:
             return None
-        if path in lvs:
-            return lvs[path]
+        if path in lvm_nodes:
+            return lvm_nodes[path]
         if record['name'] in hardware_blocks:
             return hardware_blocks[record['name']]
         ident = 'stack:' + path
@@ -2999,7 +3031,6 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         level = value(attribute(record, 'md/level'))
         partition = value(attribute(record, 'partition'))
         kind = ('bcache_device' if is_bcache(record) else 'raid_array' if level else 'partition' if partition else
-                'logical_volume' if re.fullmatch(r'LVM-[A-Za-z0-9]{64}', value(attribute(record, 'dm/uuid'), '')) else
                 'mapped_block' if value(attribute(record, 'dm/uuid')) else 'software_block')
         add(ident, kind, value(attribute(record, 'dm/name'), record['name']), record)
         expanding.add(path)
@@ -3007,7 +3038,8 @@ def add_dependencies(capture, nodes, edges, records, pvs):
             connect(block(path.rsplit('/', 1)[0]), ident)
         for key, item in record['links'].items():
             if key.startswith('slave:'):
-                slave = blocks.get(value(item), {})
+                slave_path = value(item)
+                slave = blocks.get(slave_path, {})
                 role = None
                 if kind == 'bcache_device' and slave:
                     if value(slave['links'].get('bcache/dev', {})) == path:
@@ -3015,7 +3047,7 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                     elif (value(record['links'].get('bcache/cache', {})) is not None
                           and value(slave['links'].get('bcache/set', {})) == value(record['links']['bcache/cache'])):
                         role = 'cache'
-                connect(block(value(item)), ident, role)
+                connect(thin_pool_providers.get(slave_path) or block(slave_path), ident, role)
         expanding.remove(path)
         return ident
 
@@ -3042,12 +3074,26 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                 source for record in members
                 for source in attribute(record, 'queue/logical_block_size').get('sources', [])}))
 
-    for path, vg in sorted(lv_groups.items()):
-        if vg in reported_groups:
-            continue
+    for path, ident in sorted(lvm_nodes.items()):
+        vg, lv = lvm_mappings[path][:2]
+        same_vg_slave = external_slave = False
         for key, item in blocks[path]['links'].items():
-            if key.startswith('slave:') and lv_groups.get(value(item)) != vg:
-                connect(block(value(item)), groups[vg])
+            slave = value(item)
+            if not key.startswith('slave:') or slave not in blocks:
+                continue
+            if slave in lvm_nodes:
+                slave_vg, slave_lv = lvm_mappings[slave][:2]
+                provider = lvm_nodes[slave]
+                if (slave_vg, slave_lv) != (vg, lv):
+                    provider = thin_pool_providers.get(slave, provider)
+                connect(provider, ident)
+                same_vg_slave |= slave_vg == vg
+            else:
+                external_slave = True
+                if vg not in reported_groups:
+                    connect(block(slave), groups[vg])
+        if path in missing or not same_vg_slave or external_slave:
+            connect(groups[vg], ident)
 
     def net(path):
         if path in hardware_nets:
@@ -3634,8 +3680,7 @@ def volume_group_trunks(nodes, edges, positions):
     for edge in edges:
         parent, child = edge['parent'], edge['child']
         if (edge['kind'] == 'dependency' and parent in positions and child in positions
-                and nodes[parent]['kind'] == 'volume_group'
-                and nodes[child]['kind'] == 'logical_volume'):
+                and nodes[parent]['kind'] == 'volume_group'):
             p, q = positions[parent], positions[child]
             left, source_y = p['x'] + p['width'] + 16, p['y'] + p['height'] / 2
             target_y = q['y'] + q['height'] / 2
@@ -3665,19 +3710,46 @@ def volume_group_trunks(nodes, edges, positions):
     return bends
 
 
-def dependency_geometry(edge, positions, edges, bend=None):
+def dependency_bends(positions, edges):
+    providers = {}
+    for edge in edges:
+        if edge['kind'] == 'dependency' and edge['parent'] in positions and edge['child'] in positions:
+            providers.setdefault(edge['child'], set()).add(edge['parent'])
+
+    centers = {ident: p['y'] + p['height'] / 2 for ident, p in positions.items()}
+    columns = {}
+    for child, parents in providers.items():
+        families = columns.setdefault(positions[child]['x'], {})
+        families.setdefault(tuple(sorted(parents)), []).append(child)
+
+    bends = {}
+    for x, families in columns.items():
+        spans = []
+        for parents, children in families.items():
+            heights = [centers[ident] for ident in (*parents, *children)]
+            top, bottom = min(heights), max(heights)
+            if top < bottom:
+                spans.append((top, bottom, children))
+        lane_ends, assignments = [], []
+        for top, bottom, children in sorted(spans, key=lambda span: span[:2]):
+            lane = next((i for i, end in enumerate(lane_ends) if end < top), len(lane_ends))
+            if lane == len(lane_ends):
+                lane_ends.append(bottom)
+            else:
+                lane_ends[lane] = bottom
+            assignments.append((children, lane))
+        for children, lane in assignments:
+            bend = x - 16 - 56 * (lane + 1) / (len(lane_ends) + 1)
+            bends.update(dict.fromkeys(children, bend))
+    return bends
+
+
+def dependency_geometry(edge, positions, bend=None):
     parent, child = positions[edge['parent']], positions[edge['child']]
     sx, sy = parent['x'] + parent['width'], parent['y'] + parent['height'] / 2
     tx, ty = child['x'], child['y'] + child['height'] / 2
     if bend is None:
-        families = {}
-        for item in edges:
-            if item['kind'] == 'dependency':
-                families.setdefault(item['child'], set()).add(item['parent'])
-        signature = {ident: tuple(sorted(providers)) for ident, providers in families.items()}
-        peers = sorted({signature[ident] for ident in signature
-                        if ident in positions and positions[ident]['x'] == tx})
-        bend = tx - 16 - 56 * (peers.index(signature[edge['child']]) + 1) / (len(peers) + 1)
+        bend = tx - 44
     obstacles = [p for ident, p in positions.items()
                  if ident not in (edge['parent'], edge['child'], edge.get('parent_container'))]
     endpoints = [parent, child]
@@ -3989,6 +4061,8 @@ def device_type(node):
     if node.get('software'):
         title = {'bcache_device': 'bcache', 'raid_array': 'RAID array', 'physical_volume': 'LVM PV', 'volume_group': 'LVM VG',
                  'logical_volume': 'LVM LV', 'partition': 'Partition', 'mapped_block': 'Device mapper', 'software_block': 'Block device'}.get(kind)
+        if node.get('thin_pool'):
+            title = 'LVM Thin Pool'
         if kind == 'raid_array':
             profile = value(attribute(node['observations'], 'md/level'), '')
             match = re.fullmatch(r'raid([0-9]+)', profile)
@@ -4162,7 +4236,7 @@ function volumeGroupTrunks(positions,searching){
  for(const {kind,parent,child} of data.edges){
   const p=positions.get(parent),q=positions.get(child);
   if(kind!=='dependency'||!p||!q||(!searching&&collapsed.has(parent))
-     ||byId.get(parent).kind!=='volume_group'||byId.get(child).kind!=='logical_volume')continue;
+     ||byId.get(parent).kind!=='volume_group')continue;
   if(!trunks.has(parent))trunks.set(parent,{parent,left:p.x+p.width+16,right:q.x-16,sourceY:p.y+p.height/2,targets:[]});
   const trunk=trunks.get(parent);
   trunk.right=Math.min(trunk.right,q.x-16);
@@ -4183,14 +4257,41 @@ function volumeGroupTrunks(positions,searching){
  }
  return bends;
 }
+function dependencyBends(positions,searching){
+ const providers=new Map(),columns=new Map(),bends=new Map();
+ for(const {kind,parent,child} of data.edges){
+  if(kind!=='dependency'||!positions.has(parent)||!positions.has(child)||(!searching&&collapsed.has(parent)))continue;
+  if(!providers.has(child))providers.set(child,new Set());
+  providers.get(child).add(parent);
+ }
+ for(const [child,parents] of providers){
+  const x=positions.get(child).x,key=JSON.stringify([...parents].sort());
+  if(!columns.has(x))columns.set(x,new Map());
+  const families=columns.get(x);
+  if(!families.has(key))families.set(key,{parents,children:[]});
+  families.get(key).children.push(child);
+ }
+ for(const [x,families] of columns){
+  const spans=[...families.values()].map(({parents,children})=>{
+   const heights=[...parents,...children].map(id=>{const p=positions.get(id);return p.y+p.height/2;});
+   return {top:Math.min(...heights),bottom:Math.max(...heights),children};
+  }).filter(({top,bottom})=>top<bottom).sort((a,b)=>a.top-b.top||a.bottom-b.bottom);
+  const laneEnds=[];
+  for(const span of spans){
+   const free=laneEnds.findIndex(end=>end<span.top);
+   span.lane=free<0?laneEnds.length:free;
+   laneEnds[span.lane]=span.bottom;
+  }
+  for(const {children,lane} of spans){
+   const bend=x-16-56*(lane+1)/(laneEnds.length+1);
+   for(const child of children)bends.set(child,bend);
+  }
+ }
+ return bends;
+}
 function dependencyPath(edge,positions,bend){
  const p=positions.get(edge.parent),q=positions.get(edge.child),sx=p.x+p.width,sy=p.y+p.height/2,tx=q.x,ty=q.y+q.height/2;
- if(bend===undefined){
- const families=new Map();for(const e of data.edges)if(e.kind==='dependency'){if(!families.has(e.child))families.set(e.child,new Set());families.get(e.child).add(e.parent);}
- const signature=new Map([...families].map(([id,providers])=>[id,JSON.stringify([...providers].sort())]));
- const peers=[...new Set([...signature].filter(([id])=>positions.has(id)&&positions.get(id).x===tx).map(([id,key])=>key))].sort((a,b)=>{const x=JSON.parse(a),y=JSON.parse(b);for(let i=0;i<Math.min(x.length,y.length);i++){if(x[i]!==y[i])return x[i]<y[i]?-1:1;}return x.length-y.length;});
- bend=tx-16-56*(peers.indexOf(signature.get(edge.child))+1)/(peers.length+1);
- }
+ bend=bend??tx-44;
  const obstacles=[...positions.entries()].filter(([id,p])=>id!==edge.parent&&id!==edge.child&&id!==edge.parent_container).map(([id,p])=>p),endpoints=[p,q];
  const segmentHits=new Map(),boxes=[...obstacles,...endpoints].map(box=>{const pad=endpoints.includes(box)?0:8;return [box.x-pad,box.x+box.width+pad,box.y-pad,box.y+box.height+pad];});
  function score(points){let hits=0,length=0;for(let i=1;i<points.length;i++){const [ax,ay]=points[i-1],[bx,by]=points[i],key=[Math.min(ax,bx),Math.min(ay,by),Math.max(ax,bx),Math.max(ay,by)].join(',');length+=Math.abs(ax-bx)+Math.abs(ay-by);if(!segmentHits.has(key)){let count=0;for(const [left,right,top,bottom] of boxes){if((ay===by&&top<ay&&ay<bottom&&Math.max(ax,bx)>left&&Math.min(ax,bx)<right)||(ax===bx&&left<ax&&ax<right&&Math.max(ay,by)>top&&Math.min(ay,by)<bottom))count++;}segmentHits.set(key,count);}hits+=segmentHits.get(key);}return [hits,length];}
@@ -4266,10 +4367,10 @@ function relayout(){
  else if(e.dataset.shape==='hexagon')shape.setAttribute('points','0,'+(h/2)+' 12,0 '+(w-12)+',0 '+w+','+(h/2)+' '+(w-12)+','+h+' 12,'+h);
  else shape.setAttribute('height',h);
  const toggle=e.querySelector('.toggle');if(toggle){const open=!!query||!collapsed.has(id);toggle.setAttribute('aria-expanded',String(open));toggle.querySelector('text').textContent=open?'−':'+';}}
- const trunks=volumeGroupTrunks(positions,!!query);
+ const trunks=volumeGroupTrunks(positions,!!query),bends=dependencyBends(positions,!!query);
  for(const [index,edge] of data.edges.entries()){const e=edgeElements[index],p=positions.get(edge.parent),q=positions.get(edge.child);if(edge.kind==='containment'){e.style.display='none';continue;}const shown=p&&q&&(query||!collapsed.has(edge.parent));e.style.display=shown?'':'none';if(!shown)continue;
  const sx=p.x+p.width,sy=p.y+p.height/2,tx=q.x,ty=q.y+q.height/2,bend=sx+Math.min(24,(tx-sx)/3);
- const trunk=byId.get(edge.child).kind==='logical_volume'?trunks.get(edge.parent):undefined;
+ const trunk=trunks.get(edge.parent)??bends.get(edge.child);
  e.querySelector('.link-stroke').setAttribute('d',edge.kind==='dependency'?dependencyPath(edge,positions,trunk):'M'+sx+' '+sy+'H'+bend+'V'+ty+'H'+tx);
  const label=e.querySelector('.edge-label');label.setAttribute('transform','translate('+(bend+8)+' '+(ty-10)+')');}
  const frameBounds=enclosureBounds(positions,data.frames);
@@ -4379,11 +4480,12 @@ def render_html(view):
     out.append('</g><g class="connections">')
     virtual_edges = []
     trunks = volume_group_trunks(nodes, view['edges'], positions)
+    bends = dependency_bends(positions, view['edges'])
     for edge_index, edge in enumerate(view["edges"]):
         edge_start = len(out)
         parent, child = nodes[edge["parent"]], nodes[edge["child"]]
-        trunk = trunks.get(parent['id']) if child['kind'] == 'logical_volume' else None
-        geometry = (dependency_geometry(edge, positions, view['edges'], trunk) if edge['kind'] == 'dependency'
+        bend = trunks.get(parent['id'], bends.get(child['id']))
+        geometry = (dependency_geometry(edge, positions, bend) if edge['kind'] == 'dependency'
                     else edge_geometry(positions[parent['id']], positions[child['id']]))
         out.append('<g class="edge" data-edge-id="' + str(edge_index) + '" data-parent="' + esc(parent["id"]) + '" data-child="' + esc(child["id"]) + '" data-edge-kind="' + edge["kind"] + '"' + (' style="display:none"' if edge['kind'] == 'containment' else '') + '>')
         dashed = ' stroke-dasharray="2 4"' if edge['kind'] != 'physical' else ''
@@ -4434,7 +4536,8 @@ def render_html(view):
             title_x = 14 + badge_width + 10
             title_width = w - title_x - (30 if node['id'] in children else 14)
             title_fit = (' textLength="' + str(title_width) + '" lengthAdjust="spacingAndGlyphs"') if len(title) * 6 > title_width else ''
-            out.append('<text x="' + str(title_x) + '" y="19" font-size="10" fill="#334155"' + title_fit + '>' + esc(title) + '</text>')
+            decoration = ' text-decoration="line-through"' if node.get('missing_extent') else ''
+            out.append('<text x="' + str(title_x) + '" y="19" font-size="10" fill="#334155"' + title_fit + decoration + '>' + esc(title) + '</text>')
         for row in device_content(node)['rows']:
             detail = row['text']
             summary = row['kind'] == 'summary'

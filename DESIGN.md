@@ -304,11 +304,14 @@ clears cards, enclosure titles, and the top margin. Route lines around cards
 without moving hardware. Orphan sources anchor alongside their peers.
 Extend a shared domain frame to contain its software members; proximity to
 another frame never establishes membership.
-Independent joins use separate lanes; a split does not need a lane per consumer.
-Volume groups whose logical-volume links share a horizontal gap use separate
+Dependency families in the same destination column reuse a vertical lane when
+their vertical spans are disjoint. Overlapping spans use separate lanes, and
+straight horizontal links consume no lane. A family with the same visible
+providers shares one lane across its consumers.
+Volume groups whose allocation links share a horizontal gap use separate
 trunks within that gap. Order downward trunks from right to left as their
 source centers descend, and upward trunks from left to right. Use the center
-of the visible logical-volume stack to choose its direction. Recompute the
+of the visible recipients to choose its direction. Recompute the
 trunks from the visible links after search, collapse, and expansion.
 Draw dependency lines above card fills without intercepting pointer events.
 A shared consumer remains visible while any provider is visible and expanded.
@@ -908,14 +911,36 @@ observations. Accept only block nodes whose resolved paths remain inside that
 directory. Preserve other LVM configuration and request no activation or
 metadata writes.
 
-An exported device with exact `LVM-` plus 64 alphanumeric characters is an LV
-even without the report. Its first 32 UUID characters identify the VG. Decode a
-device-mapper name only when it has two valid escaped components and the decoded
-VG matches the UUID-associated VG name; literal hyphens are doubled. Names do
-not establish identity. Keep the full DM name and raw UUID in details. An
-unavailable DM name leaves the kernel name and, without a report, an unknown VG.
-When no report describes a shared VG, connect observed external slaves without
-inventing PV identity, capacity, or allocation data.
+An `LVM-` DM UUID contains 32 alphanumeric characters for the VG and 32 for
+the LV identity, optionally followed by a layer suffix. Use this identity even
+without the report. Decode the VG and LV components of the DM name, accounting
+for doubled literal hyphens and the optional DM layer. Use the decoded LV name
+when the VG component matches the UUID-associated VG name. Keep the full DM
+name and raw UUID in details. Use the kernel name when the DM name is missing,
+and show an unknown VG when neither the report nor any mapping supplies its name.
+
+Render internal LVM devices as device-mapper cards. Internal names include
+the reserved components `_cdata`, `_cmeta`, `_corig`, `_imeta`, `_iorig`,
+`_mimage`, `_mlog`, `_pmspare`, `_rimage`, `_rmeta`, `_tdata`, `_tmeta`,
+`_vdata`, `_vorigin`, and `_wcorig`. Reserved names apply to the LV component
+after UUID identification. For each LV identity, the unsuffixed mapping can
+represent the LV, followed in priority by `-pool` and `-tpool`. Other layers and
+mappings with reserved internal names remain device-mapper cards.
+Mark the LV card `LVM Thin Pool` when a captured `-tpool` DM UUID layer
+shares its VG and LV identity.
+
+Draw captured slave links from the supplying mapping to the consuming mapping.
+When a `-tpool` mapping supplies a consumer outside its own LV identity, draw
+that link from the thin pool LV card. Preserve the captured slave path in the
+consumer's observations and keep links between mappings of the pool itself.
+Connect the VG to mappings without a same-VG slave and to
+mappings with an observed non-LVM slave. When no report describes the VG, feed
+its observed non-LVM slaves into the VG without inventing PV identity, capacity,
+or allocation data.
+An LVM DM UUID layer of the form `-missing_<number>_<number>` represents a
+missing-extent placeholder. Draw its dependency from the owning VG and keep
+the observed downstream slave links. Render the placeholder's card name with
+a strikethrough.
 
 Align PV cards supplied by block cards in the same column, including
 partition-backed PVs. Start the PV column one nominal card width and one

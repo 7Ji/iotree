@@ -249,6 +249,70 @@ collapsed.clear();relayout();checkRoutes();
         self.assertEqual(node['name'], 'other-root')
         self.assertIn(('pool', 'other-root'), named_pairs(view))
 
+    def test_lvm_layers_preserve_raid_and_thin_dependencies_on_replay(self):
+        controller = pci()
+        disk = observed('block', 'disk0', controller['path'] + '/block/disk0', size='1024')
+        mappings = {}
+        for index, (name, uuid) in enumerate((
+                ('array_rimage_0', '1' * 32), ('array_rmeta_0', '2' * 32),
+                ('array_rimage_1-missing_0_0', '3' * 32 + '-missing_0_0'),
+                ('array_rimage_1', '3' * 32), ('array', '4' * 32),
+                ('thin--pool_tdata', '5' * 32 + '-tdata'),
+                ('thin--pool_tmeta', '6' * 32 + '-tmeta'),
+                ('thin--pool-tpool', '7' * 32 + '-tpool'),
+                ('thin--pool', '7' * 32 + '-pool'), ('thin', '8' * 32),
+                ('thin_snapshot', '9' * 32))):
+            dm = f'dm-{index}'
+            mappings[name] = observed('block', dm, 'devices/virtual/block/' + dm,
+                                      **{'dm/name': 'vg--test-' + name, 'dm/uuid': 'LVM-' + 'a' * 32 + uuid})
+        link(mappings['array_rimage_0'], 'slave:disk0', disk)
+        for consumer, providers in {
+            'array_rimage_1': ('array_rimage_1-missing_0_0',),
+            'array': ('array_rimage_0', 'array_rmeta_0', 'array_rimage_1'),
+            'thin--pool-tpool': ('thin--pool_tdata', 'thin--pool_tmeta'),
+            'thin--pool': ('thin--pool-tpool',),
+            'thin': ('thin--pool-tpool',),
+            'thin_snapshot': ('thin--pool-tpool',),
+        }.items():
+            for name in providers:
+                provider = mappings[name]
+                link(mappings[consumer], 'slave:' + provider['name'], provider)
+
+        for exposed in (True, False):
+            with self.subTest(exposed=exposed), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'capture.json'
+                records = [controller, disk] + [record for name, record in mappings.items()
+                                                if exposed or name != 'thin--pool']
+                path.write_text(json.dumps(capture(records)), encoding='utf-8')
+                result = subprocess.run([sys.executable, '-B', str(Path(io.__file__).resolve()),
+                                         '--replay', str(path)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                view = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                                            result.stdout, re.S)[1])
+                kinds = {n['name']: n['kind'] for n in view['nodes']}
+                self.assertEqual({name for name, kind in kinds.items() if kind == 'logical_volume'},
+                                 {'array', 'thin-pool', 'thin', 'thin_snapshot'})
+                self.assertIn('<title>LVM Thin Pool: thin-pool</title>', result.stdout)
+                self.assertEqual(result.stdout.count('>LVM Thin Pool</text>'), 1)
+                self.assertEqual(kinds['array_rimage_0'], 'mapped_block')
+                self.assertEqual(kinds['array_rimage_1-missing_0_0'], 'mapped_block')
+                self.assertIn('text-decoration="line-through">array_rimage_1-missing_0_0</text>', result.stdout)
+                pool_mapping = 'thin-pool-tpool' if exposed else 'thin-pool'
+                expected = {('disk0', 'vg-test'), ('vg-test', 'array_rimage_0'), ('vg-test', 'array_rmeta_0'),
+                            ('vg-test', 'array_rimage_1-missing_0_0'),
+                            ('array_rimage_1-missing_0_0', 'array_rimage_1'),
+                            ('array_rimage_0', 'array'), ('array_rimage_1', 'array'), ('array_rmeta_0', 'array'),
+                            ('vg-test', 'thin-pool_tdata'), ('vg-test', 'thin-pool_tmeta'),
+                            ('thin-pool_tdata', pool_mapping), ('thin-pool_tmeta', pool_mapping),
+                            ('thin-pool', 'thin'), ('thin-pool', 'thin_snapshot')}
+                if exposed:
+                    expected.add((pool_mapping, 'thin-pool'))
+                self.assertEqual(named_pairs(view), expected)
+                domain = next(f for f in view['frames'] if f['kind'] == 'domain')
+                for node in view['nodes']:
+                    if node['name'] in ('array_rimage_1-missing_0_0', 'array_rimage_1', 'array'):
+                        self.assertIn(node['id'], domain['members'])
+
     def test_bond_bridge_vlan_join_split_and_orphan(self):
         data = network_capture()
         bridge = next(r for r in data['facts']['records'] if r['name'] == 'br0')
@@ -553,19 +617,26 @@ collapsed.clear();relayout();checkRoutes();
               'a': dict(x=396, y=200, width=300, height=100),
               'b': dict(x=396, y=400, width=300, height=100)}
         es = [dict(parent='p', child=ident, kind='dependency') for ident in ('a', 'b')]
-        routes = [io.dependency_geometry(e, ps, es) for e in es]
-        self.assertEqual(routes[0]['points'][-2][0], routes[1]['points'][-2][0])
+        bends = io.dependency_bends(ps, es)
+        self.assertEqual(bends['a'], bends['b'])
         ps['other'] = dict(x=0, y=600, width=300, height=100)
         es[1]['parent'] = 'other'
-        routes = [io.dependency_geometry(e, ps, es) for e in es]
-        self.assertNotEqual(routes[0]['points'][-2][0], routes[1]['points'][-2][0])
+        bends = io.dependency_bends(ps, es)
+        self.assertEqual(bends['a'], bends['b'])
+        ps['level'] = dict(x=0, y=150, width=300, height=100)
+        ps['straight'] = dict(x=396, y=150, width=300, height=100)
+        straight = dict(parent='level', child='straight', kind='dependency')
+        self.assertEqual(io.dependency_bends(ps, es + [straight]), bends)
+        ps['other']['y'] = 150
+        bends = io.dependency_bends(ps, es)
+        self.assertNotEqual(bends['a'], bends['b'])
 
     def test_dependency_route_avoids_intervening_cards(self):
         positions = {'source': dict(x=0, y=0, width=300, height=100),
                      'target': dict(x=396, y=400, width=300, height=100),
                      'blocker': dict(x=280, y=150, width=200, height=100)}
         edge = dict(parent='source', child='target', kind='dependency')
-        points = io.dependency_geometry(edge, positions, [edge])['points']
+        points = io.dependency_geometry(edge, positions)['points']
         box = positions['blocker']
         for (ax, ay), (bx, by) in zip(points, points[1:]):
             hit = ((ay == by and box['y'] < ay < box['y'] + box['height']
@@ -722,7 +793,8 @@ for(const n of data.nodes){const transform=nodeElements.get(n.id).attributes.tra
 assert.equal(transform,'translate('+expected[n.id].x+' '+expected[n.id].y+')');}
 '''
         positions = io.diagram_layout(view)
-        paths = {i: io.dependency_geometry(e, positions, view['edges'])['paths'][0]
+        bends = io.dependency_bends(positions, view['edges'])
+        paths = {i: io.dependency_geometry(e, positions, bends.get(e['child']))['paths'][0]
                  for i, e in enumerate(view['edges']) if e['kind'] == 'dependency'}
         checks += ('const paths=' + json.dumps(paths) + ';' + r"""
 for(const [index,path]of Object.entries(paths)){
