@@ -138,7 +138,7 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(sum(n['kind'] == 'nvme_namespace' for n in view['nodes']), 1)
         self.assertEqual(sum(n['kind'] == 'nvme_reference' for n in view['nodes']), 1)
         self.assertEqual({n['name'] for n in view['nodes'] if n['kind'] in ('volume_group', 'logical_volume')},
-                         {'named-pool', 'named-lv'})
+                         {'named-pool', 'named--pool-named--lv'})
         for private in (nqn, namespace, vg, dashed, 'PRIVATE-NVME-', '1122334455667788'):
             self.assertNotIn(private, json.dumps(cleaned))
         io.sanitize_capture(cleaned)

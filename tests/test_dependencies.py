@@ -204,9 +204,9 @@ collapsed.clear();relayout();checkRoutes();
                 data = capture([disk, lv])
                 data['facts']['lvm'] = io.unavailable(status, ['lvm/pvs'])
                 view = io.build_topology(data)
-                node = next(n for n in view['nodes'] if n['name'] == 'root')
+                node = next(n for n in view['nodes'] if n['name'] == 'pool-root')
                 self.assertEqual(node['kind'], 'logical_volume')
-                self.assertEqual(named_pairs(view), {('disk0', 'pool'), ('pool', 'root')})
+                self.assertEqual(named_pairs(view), {('disk0', 'pool'), ('pool', 'pool-root')})
                 self.assertFalse(any(n['kind'] == 'physical_volume' for n in view['nodes']))
 
     def test_device_mapper_with_empty_uuid_on_replay(self):
@@ -229,11 +229,11 @@ collapsed.clear();relayout();checkRoutes();
                                     result.stdout, re.S)[1])
         self.assertEqual(named_pairs(view), {('disk0', 'snapshot'), ('disk1', 'snapshot')})
 
-    def test_lvm_names_decode_vg_and_lv_components_and_preserve_raw_observations(self):
+    def test_lvm_titles_use_full_dm_names(self):
         for reported in (False, True):
             for dm_name, expected_vg, expected_lv in (
-                    ('vgFast-lvSwap', 'vgFast', 'lvSwap'),
-                    ('pool--fast-swap--data', 'pool-fast', 'swap-data'),
+                    ('vgFast-lvSwap', 'vgFast', 'vgFast-lvSwap'),
+                    ('pool--fast-swap--data', 'pool-fast', 'pool--fast-swap--data'),
                     (None, 'Unknown VG', 'dm-0'),
                     ('custom', 'Unknown VG', 'custom'),
                     ('pool-root-real', 'Unknown VG', 'pool-root-real')):
@@ -309,28 +309,30 @@ collapsed.clear();relayout();checkRoutes();
                 self.assertEqual(result.returncode, 0, result.stderr)
                 view = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
                                             result.stdout, re.S)[1])
-                kinds = {n['name']: n['kind'] for n in view['nodes']}
+                kinds = {io.remove_prefix(n['name'], 'vg--test-'): n['kind'] for n in view['nodes']}
+                pool_mapping = 'thin--pool-tpool'
+                pool = 'thin--pool' if exposed else pool_mapping
                 self.assertEqual({name for name, kind in kinds.items() if kind == 'logical_volume'},
-                                 {'array', 'thin-pool', 'thin', 'thin_snapshot'})
-                self.assertIn('<title>LVM Thin Pool: thin-pool</title>', result.stdout)
+                                 {'array', pool, 'thin', 'thin_snapshot'})
+                self.assertIn(f'<title>LVM Thin Pool: vg--test-{pool}</title>', result.stdout)
                 self.assertEqual(result.stdout.count('>LVM Thin Pool</text>'), 1)
                 self.assertEqual(kinds['array_rimage_0'], 'mapped_block')
                 self.assertEqual(kinds['array_rimage_1-missing_0_0'], 'mapped_block')
-                self.assertIn('text-decoration="line-through">array_rimage_1-missing_0_0</text>', result.stdout)
-                pool_mapping = 'thin-pool-tpool' if exposed else 'thin-pool'
+                self.assertIn('text-decoration="line-through">vg--test-array_rimage_1-missing_0_0</text>', result.stdout)
                 expected = {('disk0', 'vg-test'), ('vg-test', 'array_rimage_0'), ('vg-test', 'array_rmeta_0'),
                             ('vg-test', 'array_rimage_1-missing_0_0'),
                             ('array_rimage_1-missing_0_0', 'array_rimage_1'),
                             ('array_rimage_0', 'array'), ('array_rimage_1', 'array'), ('array_rmeta_0', 'array'),
-                            ('vg-test', 'thin-pool_tdata'), ('vg-test', 'thin-pool_tmeta'),
-                            ('thin-pool_tdata', pool_mapping), ('thin-pool_tmeta', pool_mapping),
-                            ('thin-pool', 'thin'), ('thin-pool', 'thin_snapshot')}
+                            ('vg-test', 'thin--pool_tdata'), ('vg-test', 'thin--pool_tmeta'),
+                            ('thin--pool_tdata', pool_mapping), ('thin--pool_tmeta', pool_mapping),
+                            (pool, 'thin'), (pool, 'thin_snapshot')}
                 if exposed:
-                    expected.add((pool_mapping, 'thin-pool'))
-                self.assertEqual(named_pairs(view), expected)
+                    expected.add((pool_mapping, pool))
+                self.assertEqual({(io.remove_prefix(parent, 'vg--test-'), io.remove_prefix(child, 'vg--test-'))
+                                  for parent, child in named_pairs(view)}, expected)
                 domain = next(f for f in view['frames'] if f['kind'] == 'domain')
                 for node in view['nodes']:
-                    if node['name'] in ('array_rimage_1-missing_0_0', 'array_rimage_1', 'array'):
+                    if node['name'] in ('vg--test-array_rimage_1-missing_0_0', 'vg--test-array_rimage_1', 'vg--test-array'):
                         self.assertIn(node['id'], domain['members'])
 
     def test_bond_bridge_vlan_join_split_and_orphan(self):
@@ -370,7 +372,7 @@ collapsed.clear();relayout();checkRoutes();
         view = io.build_topology(data)
         self.assertEqual(named_pairs(view), {('disk0p2', 'md0'), ('disk1', 'md0'),
                                             ('md0', 'md0'), ('md0', 'pool'),
-                                            ('pool', 'volume0'), ('pool', 'volume1')})
+                                            ('pool', 'pool-volume0'), ('pool', 'pool-volume1')})
         bykind = {n['kind']: n for n in view['nodes']}
         self.assertEqual(bykind['physical_volume']['lvm_pv']['pv_uuid'], 'pv-id')
         self.assertEqual(bykind['physical_volume']['label'], 'md0')

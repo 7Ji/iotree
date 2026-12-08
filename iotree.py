@@ -3007,7 +3007,7 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                             if components else ('', ''))
         if vg_name:
             vg_names.setdefault(vg, (vg_name, attribute(record, 'dm/name')))
-        lvm_mappings[path] = (vg, lv, vg_name, lv_name, dm_name[len(base_name):])
+        lvm_mappings[path] = (vg, lv)
         if layer == 'tpool':
             thin_pools[vg, lv] = path
         if re.fullmatch(r'missing_[0-9]+_[0-9]+', layer):
@@ -3018,7 +3018,7 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                 lv_paths[vg, lv] = (rank, path)
 
     lvm_nodes = {}
-    for path, (vg, lv, vg_name, lv_name, name_suffix) in lvm_mappings.items():
+    for path, (vg, lv) in lvm_mappings.items():
         record = blocks[path]
         if vg not in groups:
             group_name, name_source = vg_names.get(vg, ('Unknown VG', attribute(record, 'dm/name')))
@@ -3026,8 +3026,6 @@ def add_dependencies(capture, nodes, edges, records, pvs):
             created[groups[vg]]['lvm_vg'] = {'vg_uuid': vg, 'name_source': name_source}
         visible = lv_paths.get((vg, lv), (None, None))[1] == path
         name = value(attribute(record, 'dm/name')) or record['name']
-        if lv_name and vg_name == created[groups[vg]]['name']:
-            name = lv_name if visible else lv_name + name_suffix
         ident = 'lv:' + vg + lv if visible else 'stack:' + path
         lvm_nodes[path] = add(ident, 'logical_volume' if visible else 'mapped_block', name, record)
         if path in missing:
@@ -3100,14 +3098,14 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                 for source in attribute(record, 'queue/logical_block_size').get('sources', [])}))
 
     for path, ident in sorted(lvm_nodes.items()):
-        vg, lv = lvm_mappings[path][:2]
+        vg, lv = lvm_mappings[path]
         same_vg_slave = external_slave = False
         for key, item in blocks[path]['links'].items():
             slave = value(item)
             if not key.startswith('slave:') or slave not in blocks:
                 continue
             if slave in lvm_nodes:
-                slave_vg, slave_lv = lvm_mappings[slave][:2]
+                slave_vg, slave_lv = lvm_mappings[slave]
                 provider = lvm_nodes[slave]
                 if (slave_vg, slave_lv) != (vg, lv):
                     provider = thin_pool_providers.get(slave, provider)

@@ -922,10 +922,11 @@ metadata writes.
 An `LVM-` DM UUID contains 32 alphanumeric characters for the VG and 32 for
 the LV identity, optionally followed by a layer suffix. Use this identity even
 without the report. Decode the VG and LV components of the DM name, accounting
-for doubled literal hyphens and the optional DM layer. Use the decoded LV name
-when the VG component matches the UUID-associated VG name. Keep the full DM
-name and raw UUID in details. Use the kernel name when the DM name is missing,
-and show an unknown VG when neither the report nor any mapping supplies its name.
+for doubled literal hyphens and the optional DM layer. Use the full observed
+DM name for LV and device-mapper card titles, including the VG prefix. Keep
+the full DM name and raw UUID in details. Use the kernel name when the DM name
+is missing, and show an unknown VG when neither the report nor any mapping
+supplies its name.
 
 Render internal LVM devices as device-mapper cards. Internal names include
 the reserved components `_cdata`, `_cmeta`, `_corig`, `_imeta`, `_iorig`,
