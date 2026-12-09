@@ -1272,8 +1272,10 @@ def discover_devtmpfs_mount():
     return discover_mount('devtmpfs')
 
 
-def route_links(namespace=None):
-    request = bytes(16)
+def route_links(namespace=None, bridge_vlans=False):
+    request = struct.pack('=B15x', 7 if bridge_vlans else 0)  # AF_BRIDGE or AF_UNSPEC
+    if bridge_vlans:
+        request += struct.pack('=HHI', 8, 29, 2)  # IFLA_EXT_MASK, RTEXT_FILTER_BRVLAN
     if namespace is not None:
         request += struct.pack('=HHi', 8, 46, namespace)
     result, received = [], 0
@@ -1348,6 +1350,28 @@ def link_data(item):
     return result
 
 
+def bridge_vlan_data(item):
+    ports = {}
+    for body, order in message_bodies(item):
+        if len(body) < 16 or body[0] != 7:
+            continue
+        attrs = netlink_attributes(body[16:], order)
+        if len(attrs.get(10, b'')) != 4 or 3 not in attrs:
+            continue
+        name = attrs[3].rstrip(b'\0').decode('utf-8', errors='surrogateescape')
+        index = str(struct.unpack_from(order + 'i', body, 4)[0])
+        bridge = str(struct.unpack(order + 'I', attrs[10])[0])
+        rows = []
+        for kind, data in netlink_attribute_items(attrs.get(26, b''), order):
+            if kind != 2 or len(data) != 4:  # IFLA_BRIDGE_VLAN_INFO
+                continue
+            flags, vid = struct.unpack(order + 'HH', data)
+            labels = [label for bit, label in ((2, 'PVID'), (4, 'Egress Untagged')) if flags & bit]
+            rows.append(' '.join([str(vid)] + labels))
+        ports[name, index] = bridge, rows
+    return ports
+
+
 def namespace_names(errors, root=None):
     """Resolve already assigned namespace IDs through existing named handles."""
     names = {}
@@ -1403,6 +1427,8 @@ def collect_veth_peers(links, errors, netns=None):
 def interpret_links(records, facts):
     link_dump = facts.get('link_dump', unavailable())
     network = link_data(link_dump)
+    vlan_dump = facts.get('bridge_vlan_dump', unavailable())
+    bridge_ports = bridge_vlan_data(vlan_dump)
     snapshots = {int(ident): (link_data(item), item if item['status'] != 'known' else None)
                  for ident, item in facts.get('peer_dumps', {}).items()}
     names = {}
@@ -1411,9 +1437,8 @@ def interpret_links(records, facts):
             attrs = netlink_attributes(body[4:], order)
             if 1 in attrs and len(attrs[1]) == 4:
                 names.setdefault(struct.unpack(order + 'i', attrs[1])[0], []).append(name)
-    for record in records:
-        if record['kind'] != 'net':
-            continue
+    interfaces = [record for record in records if record['kind'] == 'net']
+    for record in interfaces:
         attrs = record['attributes']
         for key, kind in [('bond_mode', 'bond'), ('bridge_vlan_filtering', 'bridge'), ('tun_flags', 'tun')]:
             item = attribute(record, key)
@@ -1421,6 +1446,12 @@ def interpret_links(records, facts):
                 attrs['net_kind'] = fact(kind, sources=item['sources'])
         for key, raw in network.get(record['name'], {}).items():
             attrs[key] = fact(raw, sources=link_dump['sources'])
+    filtered_bridges = {value(attribute(record, 'ifindex')) for record in interfaces
+                        if value(attribute(record, 'bridge_vlan_filtering')) == '1'}
+    for record in interfaces:
+        bridge, vlans = bridge_ports.get((record['name'], value(attribute(record, 'ifindex'))), (None, []))
+        if bridge is not None and bridge in filtered_bridges and vlans:
+            record['attributes']['bridge_vlans'] = fact(vlans, sources=vlan_dump['sources'])
     veths = [r for r in records if r['kind'] == 'net' and value(attribute(r, 'net_kind')) == 'veth']
     current = {value(attribute(r, 'ifindex')): r for r in veths}
     for record in veths:
@@ -1578,12 +1609,19 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
     usb_names = load_ids(usb_ids, ["/usr/share/hwdata/usb.ids", "/usr/share/misc/usb.ids", "/var/lib/usbutils/usb.ids"])
     records, ancestors = [], {}
     link_dump = unavailable(sources=['netlink/route/links'])
+    bridge_vlan_source = 'netlink/route/bridge-vlans'
+    bridge_vlan_dump = unavailable(sources=[bridge_vlan_source])
     if live_devices:
         try:
             link_dump = message_fact(route_links(), 'netlink/route/links')
         except (OSError, ValueError, struct.error) as exc:
             link_dump = query_failure(exc, 'netlink/route/links')
             fs.errors.append(link_dump)
+        try:
+            bridge_vlan_dump = message_fact(route_links(bridge_vlans=True), bridge_vlan_source)
+        except (OSError, ValueError, struct.error) as exc:
+            bridge_vlan_dump = query_failure(exc, bridge_vlan_source)
+            fs.errors.append(bridge_vlan_dump)
     def collect_record(job):
         kind, index, attributes, name = job
         fs = Sysfs(root_path)
@@ -1753,7 +1791,7 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
             "effective_uid": os.geteuid(), "cap_eff": cap_eff, "captured_at": now,
             "kernel_release": platform.release(),
             "facts": {"records": records, "ancestors": ancestors,
-                      "lvm": lvm, "link_dump": link_dump,
+                      "lvm": lvm, "link_dump": link_dump, "bridge_vlan_dump": bridge_vlan_dump,
                       "peer_dumps": peer_dumps, "namespace_replies": namespace_replies,
                       "pcie_services": fs.entries("bus/pci_express/devices"),
                       "errors": fs.errors}}
@@ -1826,15 +1864,16 @@ def validate_capture(capture):
         raise ValueError('Invalid UTC capture timestamp') from exc
     facts = capture.get('facts')
     fact_names = {'records', 'ancestors', 'pcie_services', 'errors', 'lvm',
-                  'link_dump', 'peer_dumps', 'namespace_replies'}
+                  'link_dump', 'bridge_vlan_dump', 'peer_dumps', 'namespace_replies'}
     if (not isinstance(facts, dict) or facts.keys() - fact_names
             or not isinstance(facts.get('records'), list)
             or not isinstance(facts.get('ancestors', {}), dict)
             or not isinstance(facts.get('pcie_services', []), list)
             or not isinstance(facts.get('errors', []), list)):
         raise ValueError('Invalid capture observations')
-    if 'link_dump' in facts:
-        validate_message_fact(facts['link_dump'])
+    for key in ('link_dump', 'bridge_vlan_dump'):
+        if key in facts:
+            validate_message_fact(facts[key])
     for key in ('peer_dumps', 'namespace_replies'):
         if key in facts:
             if not isinstance(facts[key], dict):
@@ -2218,7 +2257,8 @@ class CaptureSanitizer:
                 if key in ('interface', 'stations'):
                     self.message_fields(item, lambda body, order: self.netlink_macs(body, order, 4, {6}))
         facts = capture['facts']
-        for item in (facts.get('link_dump', unavailable()), *facts.get('peer_dumps', {}).values()):
+        for item in (facts.get('link_dump', unavailable()), facts.get('bridge_vlan_dump', unavailable()),
+                     *facts.get('peer_dumps', {}).values()):
             self.message_fields(item, self.link_macs)
         report = capture['facts'].get('lvm', {})
         if value(report) is not None:
@@ -3663,10 +3703,6 @@ def identification_rows(node):
                 if mode is not None and mode.isdecimal() and int(mode) < len(names):
                     mode = names[int(mode)] + ' (' + mode + ')'
                 rows.append('Mode: ' + (mode if mode is not None else text(item)))
-            elif net_kind == 'bridge':
-                item = attribute(record, 'bridge_vlan_filtering')
-                filtering = {'0': 'Disabled', '1': 'Enabled'}.get(value(item), text(item))
-                rows.append('VLAN filtering: ' + filtering)
             elif net_kind == 'vlan':
                 rows.append('VLAN ID: ' + field(record, 'vlan_id'))
         for key, title in fields:
@@ -3693,6 +3729,10 @@ def identification_rows(node):
         permanent = value(attribute(record, 'permanent_address'))
         if current and permanent and current.lower() != permanent.lower():
             rows.append('Permanent MAC: ' + permanent)
+    if node['kind'] == 'software_network' and value(attribute(record, 'net_kind')) == 'bridge':
+        item = attribute(record, 'bridge_vlan_filtering')
+        filtering = {'0': 'Disabled', '1': 'Enabled'}.get(value(item), text(item))
+        rows.append('VLAN filtering: ' + filtering)
     if node['kind'] == 'network_interface' and node.get('wlan'):
         for side in ('tx', 'rx'):
             rows.append('HE max ' + side.upper() + ': ' + format_rate(node['radio_maxima'][side]))
@@ -3815,6 +3855,7 @@ def lvm_capacity_rows(node):
 
 DM_TABLE_CHAR_WIDTH = 6
 LIST_PREFIX = '• '
+LIST_ROW_KINDS = {'dm-table', 'display-mode', 'bridge-vlan'}
 
 
 def dm_table_lines(node):
@@ -3870,6 +3911,14 @@ def device_content(node, show_list=True):
         rows.append({'kind': 'lvm-capacity' if node['kind'] in ('physical_volume', 'volume_group')
                      and detail.startswith(('Size: ', 'Free: ')) else 'device-identification', 'text': detail, 'y': y})
         y += 14
+    vlans = value(attribute(node.get('observations', {}), 'bridge_vlans'), [])
+    if vlans:
+        rows.append({'kind': 'device-identification', 'text': 'VLANs:', 'y': y})
+        y += 14
+    if show_list:
+        for vlan in vlans:
+            rows.append({'kind': 'bridge-vlan', 'text': LIST_PREFIX + vlan, 'y': y})
+            y += 14
     height = max(38, rows[-1]['y'] + 13 if rows else 38)
     if node.get('partition_rows'):
         height += 8 + 26 * len(node['partition_rows'])
@@ -4505,7 +4554,7 @@ button,input{font:inherit}button{cursor:pointer}.warning{background:#fff2c8;padd
 dialog{max-width:min(620px,calc(100vw - 64px));max-height:80dvh;overflow:auto;border:1px solid #94a3b8;border-radius:8px;padding:18px;color:inherit}dialog::backdrop{background:#0004}
 #viewport{flex:1;min-height:0;overflow:auto;border:1px solid #cbd5e1;background:#fafcfe;cursor:grab}
 #diagram{display:block;max-width:none}svg text{font-family:system-ui,sans-serif}.device-node{cursor:pointer;outline:none}
-svg text.dm-table,svg text.display-mode{font-family:monospace}
+svg text[data-list-row]{font-family:monospace}
 .device-node[data-collapsed="true"] > [data-list-row]{display:none}
 .device-node[data-collapsed="true"] > [data-list-row] ~ text:not([data-list-row]){transform:translateY(var(--list-offset))}
 .device-node:focus>.device-shape{stroke-width:3}.device-shape{stroke-width:1.5}.toggle{cursor:pointer}.edge{pointer-events:none}
@@ -4825,7 +4874,7 @@ def render_html(view):
     for i, node in enumerate(view["nodes"]):
         p = positions[node["id"]]
         rows = device_content(node)['rows']
-        list_rows = sum(row['kind'] in ('dm-table', 'display-mode') for row in rows)
+        list_rows = sum(row['kind'] in LIST_ROW_KINDS for row in rows)
         if list_rows:
             collapsed_list_heights[node['id']] = device_content(node, show_list=False)['height']
         can_collapse = node['id'] in children or list_rows > 0
@@ -4871,7 +4920,7 @@ def render_html(view):
             row_x = 6 if node.get('embedded_in') else 14
             table_style = (f' xml:space="preserve" textLength="{len(detail) * DM_TABLE_CHAR_WIDTH}"'
                            ' lengthAdjust="spacingAndGlyphs"' if table else '')
-            list_attr = ' data-list-row=""' if row['kind'] in ('dm-table', 'display-mode') else ''
+            list_attr = ' data-list-row=""' if row['kind'] in LIST_ROW_KINDS else ''
             out.append('<text class="' + row['kind'] + '" x="' + str(row_x) + '" y="' + str(row['y']) + '" font-size="' + ('12' if summary else '10') + '" fill="' + color + '"' + table_style + list_attr + '><title>' + esc(detail) + '</title>' + esc(display) + '</text>')
         if can_collapse:
             compact = bool(node.get('embedded_in'))

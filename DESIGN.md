@@ -706,6 +706,15 @@ Rtnetlink bridge metadata and sysfs `bridge/vlan_filtering` identify bridges.
 Show explicit enabled/disabled VLAN filtering. VLAN presence does not establish
 filtering state.
 
+Collect bridge VLAN membership in a bounded read-only AF_BRIDGE RTM_GETLINK
+dump with individual VLAN memberships. Retain the raw replies and decode them
+during replay. Match each reply to its interface by name and index, and use its
+bridge index to identify the bridge. For bridges with VLAN filtering enabled,
+show a `VLANs:` heading on the bridge and each member port with a nonempty
+membership list. In the bridge box, place `VLAN filtering` directly above
+`VLANs:`. List one ID per row with its PVID and Egress Untagged
+flags where reported. Keep the heading visible when the list is collapsed.
+
 ### VLAN interfaces
 
 Use the observed rtnetlink kind, VLAN ID, and lower links. Show `VLAN ID: …`
