@@ -1324,6 +1324,12 @@ def link_data(item):
                 result[name][key] = str(struct.unpack(order + fmt[1:], attrs[ident])[0])
         if 1 in attrs:
             result[name]['address'] = ':'.join(format(byte, '02x') for byte in attrs[1])
+        permanent = attrs.get(54, b'')  # IFLA_PERM_ADDRESS
+        if not (len(permanent) == 6 and any(permanent)) and info.get(4) == b'bond\0':
+            slave = netlink_attributes(info.get(5, b''), order)
+            permanent = slave.get(4, b'')  # IFLA_BOND_SLAVE_PERM_HWADDR
+        if len(permanent) == 6 and any(permanent):
+            result[name]['permanent_address'] = ':'.join(format(byte, '02x') for byte in permanent)
         if 16 in attrs:
             result[name]['operstate'] = {0: 'unknown', 1: 'notpresent', 2: 'down', 3: 'lowerlayerdown',
                                         4: 'testing', 5: 'dormant', 6: 'up'}.get(attrs[16][0], 'unknown')
@@ -2102,12 +2108,24 @@ class CaptureSanitizer:
             messages.append(base64.b64encode(body).decode('ascii'))
         item['value'] = messages
 
-    def netlink_macs(self, body, order, offset, kinds):
-        for kind, first, last in netlink_attribute_offsets(body, offset, len(body), order):
+    def netlink_macs(self, body, order, offset, kinds, end=None):
+        for kind, first, last in netlink_attribute_offsets(body, offset, len(body) if end is None else end, order):
             if kind in kinds and 6 <= last - first <= 20:
                 address = ':'.join(format(byte, '02x') for byte in body[first:last])
                 replacement = self.token('mac' + str(last - first), address)
                 body[first:last] = bytes.fromhex(replacement.replace(':', ''))
+
+    def link_macs(self, body, order):
+        self.netlink_macs(body, order, 16, {1, 2, 54})
+        for kind, first, last in netlink_attribute_offsets(body, 16, len(body), order):
+            if kind != 18:  # IFLA_LINKINFO
+                continue
+            info = {kind: (start, end) for kind, start, end in
+                    netlink_attribute_offsets(body, first, last, order)}
+            start, end = info.get(4, (0, 0))
+            if body[start:end] == b'bond\0' and 5 in info:
+                start, end = info[5]
+                self.netlink_macs(body, order, start, {4}, end=end)
 
     def edid(self, raw):
         data = bytearray(base64.b64decode(raw))
@@ -2201,7 +2219,7 @@ class CaptureSanitizer:
                     self.message_fields(item, lambda body, order: self.netlink_macs(body, order, 4, {6}))
         facts = capture['facts']
         for item in (facts.get('link_dump', unavailable()), *facts.get('peer_dumps', {}).values()):
-            self.message_fields(item, lambda body, order: self.netlink_macs(body, order, 16, {1, 2, 54}))
+            self.message_fields(item, self.link_macs)
         report = capture['facts'].get('lvm', {})
         if value(report) is not None:
             self.attribute_facts.add(id(report))
@@ -3670,9 +3688,14 @@ def identification_rows(node):
                      'Serial: ' + field(record, 'serial')])
     if node['kind'] == 'network_interface':
         rows.append('MAC: ' + field(record, 'address'))
-        if node.get('wlan'):
-            for side in ('tx', 'rx'):
-                rows.append('HE max ' + side.upper() + ': ' + format_rate(node['radio_maxima'][side]))
+    if node['kind'] in ('network_interface', 'software_network'):
+        current = value(attribute(record, 'address'))
+        permanent = value(attribute(record, 'permanent_address'))
+        if current and permanent and current.lower() != permanent.lower():
+            rows.append('Permanent MAC: ' + permanent)
+    if node['kind'] == 'network_interface' and node.get('wlan'):
+        for side in ('tx', 'rx'):
+            rows.append('HE max ' + side.upper() + ': ' + format_rate(node['radio_maxima'][side]))
     if node['kind'] == 'bluetooth_controller':
         item = attribute(record, 'Address')
         if item['status'] != 'not_exposed':

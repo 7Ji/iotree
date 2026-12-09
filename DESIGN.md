@@ -643,7 +643,10 @@ Keep all raw network records in captures. Display virtual members only when
 they participate in a dependency component connected to a hardware-backed
 interface, following master and VLAN lower links across the whole component.
 Read-only RTM_GETLINK supplies kind, VLAN ID, bond mode, bridge VLAN filtering,
-and veth metadata. Retain reply bodies in response order with source byte
+permanent MAC addresses, and veth metadata. Use the permanent address from
+`IFLA_PERM_ADDRESS` when present, with the bond slave's `IFLA_BOND_SLAVE_PERM_HWADDR`
+as a fallback. Show `Permanent MAC` in an interface body only when both MAC
+addresses are known and differ. Retain reply bodies in response order with source byte
 order. Preserve query statuses and fallback sysfs reads. Interpret link fields
 and match interfaces during replay.
 
@@ -725,7 +728,7 @@ Resolve namespace IDs to names through read-only RTM_GETNSID handles in
 `--netns`. Preserve the replies and query failures from those handles.
 Determine peer names, states, and addresses during interpretation.
 
-Each on-host veth has exactly `State:`, `MAC:`, and `Peer:` body lines. An
+Each on-host veth has `State:`, `MAC:`, and `Peer:` body lines. An
 unreadable peer MAC displays `Unknown`; peer namespace and raw observations stay
 in details. Peer metadata creates no extra boxes, edges, or layout constraints.
 
@@ -1000,7 +1003,8 @@ nodes separately. The operation adds no metadata and leaves normal validation
 and repeated sanitization valid.
 Never save a replacement-to-original map.
 
-Replace USB/NVMe/input serials, Ethernet/WLAN/Bluetooth/peer MACs, SAS
+Replace USB/NVMe/input serials, current and permanent network MACs,
+Bluetooth/peer MACs, SAS
 addresses, NVMe UUID/NGUID/EUI/subsystem NQNs, LVM PV/VG/LV and other
 device-mapper identifiers, bcache UUIDs, ATA serial/WWN words, and PCIe Device
 Serial Number extended-capability bytes, and EDID product serial fields.
