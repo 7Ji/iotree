@@ -1131,11 +1131,14 @@ def edid_display(raw):
             if block[21] and block[22]:
                 base_image_size = (block[21] * 10, block[22] * 10)
             descriptors = [block[i:i + 18] for i in range(54, 126, 18)]
-            model = next((name for data in descriptors if data[:5] == b'\0\0\0\xfc\0'
-                          and (name := edid_text(data[5:]))), '')
+            names = (edid_text(data[5:]) for data in descriptors if data[:5] == b'\0\0\0\xfc\0')
+            model = next(filter(None, names), '')
         elif block[0] == 0x02 and 4 <= block[2] <= 109:
             descriptors = [block[i:i + 18] for i in range(block[2], 110, 18)]
-        elif block[0] == 0x70 and (sections := list(displayid_blocks(block))):
+        elif block[0] == 0x70:
+            sections = list(displayid_blocks(block))
+            if not sections:
+                continue
             form = DISPLAYID_FORMS.get(block[1] >> 4, {}).get(block[3], form)
             for offset, tag, data in sections:
                 if tag in (0x00, 0x20) and len(data) >= 12:

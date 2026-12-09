@@ -1027,6 +1027,9 @@ readable. Sanitization changes identifier fields only.
 
 ## Tests and review
 
+`iotree.py` must parse with the Python 3.7 grammar. The synthetic suite checks
+this grammar even when run with a newer interpreter.
+
 `python3 -m tests` runs the standard-library synthetic suite. Tests use small
 constructed observations, mocked reads, and temporary sysfs trees; they do not
 require live inventories, remote access, populated captures, or a second
