@@ -650,12 +650,13 @@ addresses are known and differ. Retain reply bodies in response order with sourc
 order. Preserve query statuses and fallback sysfs reads. Interpret link fields
 and match interfaces during replay.
 
-### Ethernet interfaces
+### Interface link summary
 
-Show interface name, negotiated Mbit/s speed, duplex, and link state. Nonpositive
-speed is unknown; carrier zero is inactive. Sysfs speed supplies no maximum, and
-PCIe bandwidth is not an Ethernet maximum. Read speed and duplex only for
-Ethernet; WLAN stores these attributes as not applicable.
+Use one link summary for physical and virtual interfaces. Show the available
+kernel-reported speed, duplex, and operational state in that order. Treat
+nonpositive speed as unknown and zero carrier as inactive. Sysfs speed supplies
+no maximum. Read speed and duplex for Ethernet link types, including virtual
+interfaces. WLAN stores these two attributes as not applicable.
 
 ### WLAN
 
@@ -737,7 +738,8 @@ Resolve namespace IDs to names through read-only RTM_GETNSID handles in
 `--netns`. Preserve the replies and query failures from those handles.
 Determine peer names, states, and addresses during interpretation.
 
-Each on-host veth has `State:`, `MAC:`, and `Peer:` body lines. An
+Each on-host veth uses the interface link summary and has `MAC:` and `Peer:`
+body lines. An
 unreadable peer MAC displays `Unknown`; peer namespace and raw observations stay
 in details. Peer metadata creates no extra boxes, edges, or layout constraints.
 

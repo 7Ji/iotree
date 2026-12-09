@@ -559,11 +559,15 @@ collapsed.clear();relayout();checkRoutes();
         self.assertEqual(sum(n['kind'] == 'bcache_device' for n in view['nodes']), 1)
 
     def test_bond_mode_and_explicit_bridge_filtering_metadata(self):
-        view = io.build_topology(network_capture())
+        data = network_capture()
+        bond_record = next(r for r in data['facts']['records'] if r['name'] == 'bond0')
+        bond_record['attributes'].update(speed=io.fact('2500'), duplex=io.fact('full'), operstate=io.fact('up'))
+        view = io.build_topology(data)
         bond = next(n for n in view['nodes'] if n['name'] == 'bond0')
         bridge = next(n for n in view['nodes'] if n['name'] == 'br0')
         vlan = next(n for n in view['nodes'] if n['name'] == 'br0.66')
-        for node in (bond, bridge, vlan):
+        self.assertEqual(bond['label'], 'bond0 · 2.5 Gb/s · full · up')
+        for node in (bridge, vlan):
             self.assertEqual(node['label'], node['name'])
         self.assertIn('VLAN ID: 66', io.identification_rows(vlan))
         bond['observations']['attributes']['bond_mode'] = io.fact('4')

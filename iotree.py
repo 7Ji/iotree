@@ -1665,7 +1665,7 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                 attributes += ' nsid uuid nguid eui subsysnqn'
         for attr in attributes.split():
             if (kind == 'net' and attr in ('speed', 'duplex')
-                    and (is_wlan(record) or '/virtual/' in path or value(attribute(record, 'type')) != '1')):
+                    and (is_wlan(record) or value(attribute(record, 'type')) != '1')):
                 record['attributes'][attr] = unavailable('not_applicable', [alias + '/' + attr])
             elif kind == 'bluetooth_controller' and attr != 'uevent':
                 record['attributes'][attr] = unavailable()
@@ -2455,6 +2455,29 @@ def iommu(links):
         return unavailable("unknown", group["sources"])
 
 
+def network_link_summary(record):
+    rate = unavailable('not_applicable')
+    parts = [record['name']]
+    if not is_wlan(record):
+        speed = number(attribute(record, 'speed'))
+        carrier = attribute(record, 'carrier')
+        if value(carrier) == '0':
+            rate = unavailable('inactive', carrier['sources'])
+        elif value(speed) is not None and value(speed) <= 0:
+            rate = unavailable('unknown', speed['sources'])
+        else:
+            rate = aggregate(speed, fact(1), 1e6)
+        if rate['status'] in ('known', 'inactive'):
+            parts.append(format_rate(rate))
+        duplex = value(attribute(record, 'duplex'))
+        if duplex in ('full', 'half'):
+            parts.append(duplex)
+    state = value(attribute(record, 'operstate'))
+    if state:
+        parts.append(state)
+    return ' · '.join(parts), rate
+
+
 def build_topology(capture):
     nodes, paths = {}, {}
     records = copy.deepcopy(capture["facts"]["records"])
@@ -2757,16 +2780,8 @@ def build_topology(capture):
         parent = nearest(path, {'pci', 'usb', 'usb_gadget'})
         if parent == 'system':
             parent = controller(path.rsplit('/net/', 1)[0], 'network_controller')
-        speed = number(attribute(record, 'speed'))
-        if value(attribute(record, 'carrier')) == '0':
-            rate = unavailable('inactive', attribute(record, 'carrier')['sources'])
-        elif value(speed) is not None and value(speed) <= 0:
-            rate = unavailable('unknown', speed['sources'])
-        else:
-            rate = aggregate(speed, fact(1), 1e6)
-        state = value(attribute(record, 'operstate'), 'unknown')
+        label, rate = network_link_summary(record)
         if wlan:
-            label = record['name'] + ' · ' + state
             radio_rates = {side: number(attribute(record, 'wlan_' + side + '_bitrate')) for side in ('tx', 'rx')}
             for side, item in radio_rates.items():
                 if value(attribute(record, 'carrier')) == '0':
@@ -2775,9 +2790,6 @@ def build_topology(capture):
                     radio_rates[side] = unavailable('unknown', item['sources'])
             rate = directional_color_rate(radio_rates)
             maxima = wireless_maximum(record)
-        else:
-            duplex = value(attribute(record, 'duplex'), 'unknown duplex')
-            label = record['name'] + ' · ' + format_rate(rate) + ' · ' + duplex + ' · ' + state
         interface = add('network_interface', record['name'], path, parent, label,
                         wlan=wlan, current_rate=rate, max_rate=unavailable(), observations=record)
         if wlan:
@@ -3408,7 +3420,10 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         record = nets.get(path)
         if not record:
             return None
-        return add('net-stack:' + path, 'software_network', record['name'], record)
+        ident = add('net-stack:' + path, 'software_network', record['name'], record)
+        node = created[ident]
+        node['label'], node['current_rate'] = network_link_summary(record)
+        return ident
 
     relations, neighbors = set(), {}
     for path, record in sorted(nets.items()):
@@ -3690,11 +3705,11 @@ def identification_rows(node):
             fields = [('bcache/state', 'State'), ('bcache/running', 'Running'), ('bcache/dirty_data', 'Dirty data')]
         if node['kind'] == 'software_network':
             net_kind = value(attribute(record, 'net_kind'))
-            fields = [('operstate', 'State'), ('address', 'MAC')]
+            fields = [('address', 'MAC')]
             if net_kind == 'veth':
                 fields = []
                 rows.extend([label + ': ' + value(attribute(record, key), 'Unknown') for key, label in
-                             [('operstate', 'State'), ('address', 'MAC'), ('peer_address', 'Peer')]])
+                             [('address', 'MAC'), ('peer_address', 'Peer')]])
             if net_kind == 'bond':
                 item = attribute(record, 'bond_mode')
                 mode = value(item)

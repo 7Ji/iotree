@@ -129,7 +129,8 @@ class PeerTests(unittest.TestCase):
         for node in view['nodes']:
             if node['name'] in ('end1', 'end2'):
                 self.assertEqual(io.identification_rows(node), [
-                    'State: up', 'MAC: 02:00:00:00:00:01', 'Peer: 02:00:00:00:00:01'])
+                    'MAC: 02:00:00:00:00:01', 'Peer: 02:00:00:00:00:01'])
+                self.assertEqual(node['label'], node['name'] + ' · up')
         self.assertEqual(len([n for n in view['nodes'] if n['name'] in ('end1', 'end2')]), 2)
 
     @unittest.skipUnless(shutil.which('node'), 'optional offline UI check requires Node.js')
@@ -144,7 +145,7 @@ class PeerTests(unittest.TestCase):
         self.assertFalse(any(e.get('role') == 'peer' for e in view['edges']))
         host_node = next(n for n in view['nodes'] if n['name'] == host['name'])
         self.assertEqual(io.identification_rows(host_node), [
-            'State: up', 'MAC: 02:00:00:00:00:01', 'Peer: Unknown'])
+            'MAC: 02:00:00:00:00:01', 'Peer: Unknown'])
         peer = veth('host0', '2', '6')
         peer['attributes']['operstate'] = io.fact('down')
         peer['attributes']['address'] = io.fact('02:00:00:00:00:02')
@@ -154,7 +155,7 @@ class PeerTests(unittest.TestCase):
         view = io.build_topology(data)
         host_node = next(n for n in view['nodes'] if n['name'] == host['name'])
         self.assertEqual(io.identification_rows(host_node), [
-            'State: up', 'MAC: 02:00:00:00:00:01', 'Peer: 02:00:00:00:00:02'])
+            'MAC: 02:00:00:00:00:01', 'Peer: 02:00:00:00:00:02'])
         document = io.render_html(view)
         payload = json.loads(re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>', document, re.S)[1])
         checks = r"""
