@@ -3715,8 +3715,7 @@ def identification_rows(node):
         rows.extend(['Serial: ' + text(identity['serial']), 'FW: ' + text(identity['firmware'])])
     if 'nvme_observations' in node:
         record = node['nvme_observations']
-        instance = re.fullmatch(r'nvme(\d+)', record['name'])
-        rows.extend(['NVMe: ' + (instance[1] if instance else record['name']), 'Model: ' + field(record, 'model')])
+        rows.append('Model: ' + field(record, 'model'))
         rows.extend(['Serial: ' + field(record, 'serial'), 'FW: ' + field(record, 'firmware_rev')])
     return rows
 

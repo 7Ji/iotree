@@ -205,10 +205,11 @@ class InterpretationTests(unittest.TestCase):
         owner = next(n for n in view["nodes"] if n.get("address") == endpoint["name"])
         self.assertEqual(namespace["parent"], owner["id"])
         self.assertNotIn('nvme0', owner['label'])
-        self.assertIn('NVMe: 0', io.identification_rows(owner))
         self.assertIn('Model: Disk', io.identification_rows(owner))
         document = io.render_html(view)
         svg = ET.fromstring(document[document.index('<svg id="diagram"'):document.index('</svg>') + 6])
+        controller_box = next(e for e in svg.iter() if e.get('data-node-id') == owner['id'])
+        self.assertFalse(any('NVMe: ' in ''.join(e.itertext()) for e in controller_box if e.tag.endswith('}text')))
         box = next(e for e in svg.iter() if e.get('data-node-id') == namespace['id'])
         texts = [e for e in box if e.tag.endswith('}text')]
         self.assertEqual(sum(e.text == 'nvme0n1' for e in texts), 1)

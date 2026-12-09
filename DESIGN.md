@@ -530,8 +530,8 @@ Empty ports remain visible and do not indicate a permission failure.
 
 ### NVMe
 
-Enrich the owning PCI row with the NVMe controller role, kernel instance, and
-model. Namespace children remain distinct. A shared namespace has one canonical
+Enrich the owning PCI row with the NVMe controller role and identity fields.
+Namespace children show their kernel names. A shared namespace has one canonical
 row under the first owning controller in numeric address order and reference
 rows under other owners. Match using exposed subsystem and namespace identity,
 not NSID alone across unrelated controllers. Prefer nonzero UUID, NGUID, or EUI
@@ -544,9 +544,9 @@ A namespace head may establish membership through `subsysnqn` or an
 explicitly unresolved namespace. Native multipath heads remain in the hardware
 tree. PCIe and NVMe identifiers, serials, firmware, and path failures remain
 in details.
-The PCI header and description remain intact. Dedicated body rows show
-`NVMe: NUMBER`, model, serial, and firmware; keep the full `nvmeN` kernel name
-in observations and details.
+The PCI header and description remain intact. Dedicated controller body rows
+show model, serial, and firmware. Keep the full `nvmeN` kernel name in
+observations and details.
 
 ### SD/MMC
 
