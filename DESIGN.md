@@ -386,6 +386,11 @@ IOMMU backgrounds use deterministic pale group colors. Missing groups are
 neutral. Text stays readable without white halos or label outline strokes;
 legends explain numeric rates and grouping without relying on color alone.
 
+Render body lists in monospace. Start each item on its own row with `• `.
+Wrap long items without truncation and indent continuations by two spaces.
+When sizing a box for a wrapped list, use the same character advance as the
+rendered text.
+
 ### Enclosures and layout
 
 Enclosures contain PCI domains, IOMMU groups, controller children, NVMe
@@ -410,6 +415,11 @@ collapse-all, search, pan, zoom, keyboard-accessible details, and speed/group
 legends. Search temporarily expands matching paths and clearing it restores
 the previous collapse state. A floating toolbox contains Info, search,
 collapse/expand, and zoom. Legends remain in a separate always-visible panel.
+A node with children, downstream consumers, or a nonempty body list has a
+collapse control. Collapse hides the node's body list and child rows, applies
+branch visibility to its descendants, and shrinks its box around the remaining
+content. Collapse-all includes every node with a collapse control. Search
+temporarily reveals body lists along matching paths.
 Info opens automatically only for a rootless capture or permission, read-error,
 or device-disappearance diagnostics; otherwise the diagram opens directly.
 Info remains available from the toolbox.
@@ -610,14 +620,11 @@ search behavior, and downstream provider attachments. Rows are single-line,
 square-cornered, and inset within the owning block box. The container fits its
 visible contents.
 
-A partition with dependents has a compact collapse button; a leaf has none.
-Collapsing keeps the row and hides its downstream consumers unless another
-expanded provider exposes a shared consumer. A block container with partitions
-or dependents also has a collapse button, including a block used directly as a
-PV. Its collapse hides the partition rows and their consumers, and reduces its
-height to the remaining body. Hide outgoing dependency lines from collapsed
+A partition's collapse button is compact. Collapsing keeps the partition row
+and hides its downstream consumers unless another expanded provider exposes a
+shared consumer. Collapsing a block container hides its embedded partition
+rows and their consumers. Hide outgoing dependency lines from collapsed
 providers even when their consumer remains visible through another provider.
-Collapse-all includes dependent partitions; search temporarily reveals paths.
 Enclosures and connection routes follow visible container height.
 
 ## Network I/O
@@ -809,19 +816,42 @@ change formats, allocate buffers, start streams, or write sysfs.
 ### DRM display outputs
 
 Collect `cardN-CONNECTOR` entries from `class/drm` with status, enabled, dpms,
-modes, and connector_id. Ignore card/render nodes and index controls. Keep
-connected and disconnected connectors as `Display output` boxes beneath their
-hardware owner. Show the connector without the `cardN-` prefix, connection and
-activation state, and `Current: WIDTH×HEIGHT @ Hz` only when the DRM query
-establishes it. Advertised modes remain details; disconnected or disabled
-outputs are inactive.
+modes, connector_id, and binary EDID. Ignore card/render nodes and index
+controls. Keep connected and disconnected connectors as `Display output`
+boxes beneath their hardware owner. Omit the `cardN-` prefix from the connector
+name and strike it through when the connector reports `disabled`. Label the power state
+`Display Power Management Signaling`.
+Keep the connection status, raw enabled state, and advertised modes in the
+details. An output reporting `disabled` is inactive unless it reports
+`disconnected` and the DRM query establishes a current mode.
 
 Query the primary card with GETCONNECTOR, GETENCODER, and GETCRTC only.
-Give GETCONNECTOR one temporary mode slot and `count_modes=1`.
+Start GETCONNECTOR with one mode slot and `count_modes=1`. If it reports a
+larger mode list, retry with room for the list, bounded to 4096 modes and three
+queries. Always pass a positive capacity to avoid forcing a probe. Retain the
+complete returned mode list when it fits.
 Follow current encoder/CRTC IDs and retain mode validity, dimensions, pixel
 clock, totals, and flags. Calculate nominal refresh with interlace, doublescan,
 and vscan. Unbound or invalid mode is inactive; never select an advertised mode
 as a fallback.
+
+Give each connector reporting `connected` one display child attached to the
+right with a solid horizontal line. Label this line with the connector's
+current mode or its availability. When a connector reports `disconnected` and
+the DRM query establishes a current mode, attach a Display child with the
+struck-through title `unconnected` and an empty body. Draw the child's outline
+and the line carrying the mode with dotted strokes. Include the child in the
+output's enclosing groups and apply the same IOMMU group tint. The child's
+heading combines the EDID model and physical screen diagonal, when present,
+with the DisplayID 1.x product type or 2.x primary use case. Give each defined product classification
+its own label. Use Display for a generic display or when the classification is
+unavailable. Compute the diagonal in inches from both physical dimensions.
+Prefer DisplayID image dimensions, then a base EDID detailed timing, then
+the base image dimensions, then a CTA detailed timing. Omit the diagonal
+when no source supplies both dimensions.
+List advertised modes in source order. Use the DRM mode list when available,
+or the detailed timings decoded from EDID, CTA, and DisplayID
+when the list is unavailable. Show Unknown when no complete timing is available.
 
 ### V4L2 video devices
 
@@ -901,9 +931,7 @@ LVM membership.
 For a live device mount with a device-mapper control node, optionally read the
 active table with a bounded `dmsetup table` query addressed by major and minor.
 Record the command's complete table output with its default key masking.
-Show each captured row in the card body with a `• ` prefix. Wrap long rows
-without truncation and indent their continuations by two spaces. Use the same
-monospaced character advance for display and card sizing.
+List the captured table rows in output order in the card body.
 
 ### LVM
 
@@ -975,7 +1003,8 @@ Never save a replacement-to-original map.
 Replace USB/NVMe/input serials, Ethernet/WLAN/Bluetooth/peer MACs, SAS
 addresses, NVMe UUID/NGUID/EUI/subsystem NQNs, LVM PV/VG/LV and other
 device-mapper identifiers, bcache UUIDs, ATA serial/WWN words, and PCIe Device
-Serial Number extended-capability bytes. Preserve unrelated bytes, lengths,
+Serial Number extended-capability bytes, and EDID product serial fields.
+Preserve unrelated bytes, lengths,
 capabilities, checksums, absent values, zero/broadcast sentinels, statuses, and
 sources. Replace repeated copies in paths, links, diagnostics, and encoded
 fields; Bluetooth address-derived object names change with their addresses.

@@ -53,7 +53,7 @@ INDEXES = {
     "bluetooth_controller": ("class/bluetooth", "uevent Address Name Alias Powered"),
     "bluetooth_device": ("", "Address Name Alias Adapter Connected ServicesResolved UUIDs"),
     "bluetooth_audio": ("", "Device UUID Codec Configuration State Delay Volume"),
-    "display_output": ("class/drm", "status enabled dpms modes connector_id"),
+    "display_output": ("class/drm", "status enabled dpms modes connector_id edid"),
     "video_io": ("class/video4linux", "name index dev"),
     "audio_card": ("class/sound", "id number"),
     "audio_pcm": ("class/sound", "dev pcm_class"),
@@ -803,12 +803,16 @@ def directional_color_rate(rates):
 # Field offsets in the Linux UAPI output buffers.
 VIDEO_FORMAT_FIELDS = {'width': (0, 'I'), 'height': (4, 'I'), 'pixelformat': (8, 'I')}
 VIDEO_PARAMETER_FIELDS = {'numerator': (12, 'I'), 'denominator': (16, 'I')}
+DRM_MODE_SIZE = 68
+DRM_MODE_LIMIT = 4096
+DRM_MODE_FIELDS = {'clock': (0, 'I'), 'width': (4, 'H'), 'htotal': (10, 'H'),
+                   'height': (14, 'H'), 'vtotal': (20, 'H'), 'vscan': (22, 'H'),
+                   'flags': (28, 'I')}
 QUERY_FIELDS = {
     'drm_connector': (80, {'encoder_id': (44, 'I')}),
     'drm_encoder': (20, {'crtc_id': (8, 'I')}),
-    'drm_crtc': (104, {'mode_valid': (32, 'I'), 'clock': (36, 'I'), 'width': (40, 'H'),
-                      'htotal': (46, 'H'), 'height': (50, 'H'), 'vtotal': (56, 'H'),
-                      'vscan': (58, 'H'), 'flags': (64, 'I')}),
+    'drm_crtc': (104, {'mode_valid': (32, 'I'), **{
+        field: (36 + offset, fmt) for field, (offset, fmt) in DRM_MODE_FIELDS.items()}}),
     'v4l2_capability': (104, {'capabilities': (84, 'I'), 'device_caps': (88, 'I')}),
     'v4l2_format_capture': (200, VIDEO_FORMAT_FIELDS),
     'v4l2_format_output': (200, VIDEO_FORMAT_FIELDS),
@@ -835,6 +839,10 @@ def query_data(item):
     raw = base64.b64decode(item['value'], validate=True)
     if len(raw) != size + offset or query == 'drm_connector' and any(raw[:32]):
         raise ValueError('Invalid device query buffer')
+    if query == 'drm_connector':
+        modes = base64.b64decode(item.get('mode_buffer', ''), validate=True)
+        if len(modes) % DRM_MODE_SIZE or len(modes) > DRM_MODE_LIMIT * DRM_MODE_SIZE:
+            raise ValueError('Invalid DRM mode buffer')
     order = '<' if order == 'little' else '>'
     return {field: struct.unpack_from(order + fmt, raw, offset + position)[0]
             for field, (position, fmt) in fields.items()}
@@ -895,7 +903,10 @@ class DeviceQueries:
             fcntl.ioctl(fd, request, buffer, True)
             if query == 'drm_connector':
                 buffer[:32] = bytes(32)  # Four userspace array pointers.
-                metadata['mode_buffer'] = base64.b64encode(metadata['mode_buffer']).decode('ascii')
+                count = struct.unpack_from('=I', buffer, 32)[0]
+                modes = metadata['mode_buffer']
+                raw = modes[:count * DRM_MODE_SIZE] if count * DRM_MODE_SIZE <= len(modes) else b''
+                metadata['mode_buffer'] = base64.b64encode(raw).decode('ascii')
             return fact(base64.b64encode(buffer).decode('ascii'), sources=[source], operation='ioctl',
                         encoding='base64', byte_order=sys.byteorder, query=query, **metadata)
         except OSError as exc:
@@ -913,13 +924,23 @@ class DeviceQueries:
                                       else self.failure(exc, source))
             return attrs
         try:
-            temporary_mode = ctypes.create_string_buffer(68)
-            buffer = bytearray(80)
-            struct.pack_into('=Q', buffer, 8, ctypes.addressof(temporary_mode))
-            struct.pack_into('=I', buffer, 32, 1)  # Never force-probe a connector.
-            struct.pack_into('=I', buffer, 48, connector_id)
-            attrs['drm_connector'] = self.query(fd, source, 'DRM_IOCTL_MODE_GETCONNECTOR',
-                ioctl_request('d', 0xa7, 80), buffer, 'drm_connector', mode_buffer=temporary_mode)
+            capacity = 1
+            for _ in range(3):
+                modes = ctypes.create_string_buffer(capacity * DRM_MODE_SIZE)
+                buffer = bytearray(80)
+                struct.pack_into('=Q', buffer, 8, ctypes.addressof(modes))
+                struct.pack_into('=I', buffer, 32, capacity)  # Zero would force a probe.
+                struct.pack_into('=I', buffer, 48, connector_id)
+                connector = self.query(fd, source, 'DRM_IOCTL_MODE_GETCONNECTOR',
+                    ioctl_request('d', 0xa7, 80), buffer, 'drm_connector', mode_buffer=modes)
+                if connector['status'] != 'known':
+                    attrs.setdefault('drm_connector', connector)
+                    break
+                attrs['drm_connector'] = connector
+                count = struct.unpack_from('=I', buffer, 32)[0]
+                if count <= capacity or count > DRM_MODE_LIMIT:
+                    break
+                capacity = count
             encoder = query_data(attrs['drm_connector']).get('encoder_id', 0)
             if not encoder:
                 return attrs
@@ -985,10 +1006,9 @@ def effective_video_caps(item):
 
 def display_mode(record):
     attrs = record['attributes']
-    for key, inactive in (('status', 'disconnected'), ('enabled', 'disabled')):
-        item = attrs.get(key, unavailable())
-        if value(item) == inactive:
-            return unavailable('inactive', item['sources'])
+    enabled = attribute(record, 'enabled')
+    if value(enabled) == 'disabled' and value(attribute(record, 'status')) != 'disconnected':
+        return unavailable('inactive', enabled['sources'])
     for key, field in (('drm_connector', 'encoder_id'), ('drm_encoder', 'crtc_id'), ('drm_crtc', 'mode_valid')):
         item = attrs.get(key, unavailable())
         if item['status'] != 'known':
@@ -996,17 +1016,172 @@ def display_mode(record):
         if not query_data(item)[field]:
             return unavailable('inactive', item['sources'])
     item = attrs['drm_crtc']
-    mode = query_data(item)
-    if not all(mode[k] > 0 for k in ('width', 'height', 'clock', 'htotal', 'vtotal')):
+    timing = drm_timing(query_data(item))
+    if timing is None:
         return unavailable('unknown', item['sources'])
+    return fact(format_display_timing(timing), sources=item['sources'])
+
+
+def drm_timing(mode):
+    if not all(mode[k] > 0 for k in ('width', 'height', 'clock', 'htotal', 'vtotal')):
+        return None
     hz = mode['clock'] * 1000 / (mode['htotal'] * mode['vtotal'])
-    if mode['flags'] & 16:
+    interlaced = bool(mode['flags'] & 16)
+    if interlaced:
         hz *= 2
     if mode['flags'] & 32:
         hz /= 2
     if mode['vscan'] > 1:
         hz /= mode['vscan']
-    return fact('{}×{} @ {:g} Hz'.format(mode['width'], mode['height'], round(hz, 3)), sources=item['sources'])
+    return mode['width'], mode['height'], hz, interlaced
+
+
+def format_display_timing(timing, show_interlace=False):
+    width, height, hz, interlaced = timing
+    return '{}×{}{} @ {:g} Hz'.format(width, height, 'i' if show_interlace and interlaced else '', round(hz, 3))
+
+
+def drm_advertised_timings(item):
+    if item['status'] != 'known':
+        return []
+    order = '<' if item['byte_order'] == 'little' else '>'
+    count = struct.unpack_from(order + 'I', base64.b64decode(item['value']), 32)[0]
+    modes = base64.b64decode(item.get('mode_buffer', ''), validate=True)
+    if count > DRM_MODE_LIMIT or len(modes) != count * DRM_MODE_SIZE:
+        return []
+    timings = []
+    for start in range(0, len(modes), DRM_MODE_SIZE):
+        mode = {key: struct.unpack_from(order + fmt, modes, start + offset)[0]
+                for key, (offset, fmt) in DRM_MODE_FIELDS.items()}
+        timing = drm_timing(mode)
+        if timing is not None:
+            timings.append(timing)
+    return timings
+
+
+def edid_blocks(raw):
+    if len(raw) < 128 or raw[:8] != bytes.fromhex('00 ff ff ff ff ff ff 00') or sum(raw[:128]) % 256:
+        return
+    yield 0, raw[:128]
+    for start in range(128, min(len(raw) - 127, (1 + raw[126]) * 128), 128):
+        block = raw[start:start + 128]
+        if sum(block) % 256 == 0:
+            yield start, block
+
+
+def displayid_blocks(block):
+    end = 5 + block[2]
+    if end >= 127 or sum(block[1:end + 1]) % 256:
+        return
+    start = 5
+    while start + 3 <= end:
+        size = block[start + 2]
+        if start + 3 + size > end:
+            break
+        yield start, block[start], block[start + 3:start + 3 + size]
+        start += 3 + size
+
+
+def edid_detailed_timing(data):
+    clock = int.from_bytes(data[:2], 'little') * 10
+    width = data[2] + ((data[4] & 0xf0) << 4)
+    height = data[5] + ((data[7] & 0xf0) << 4)
+    htotal = width + data[3] + ((data[4] & 15) << 8)
+    vtotal = height + data[6] + ((data[7] & 15) << 8)
+    # EDID encodes interlaced detailed timings per field.
+    if data[17] & 0x80:
+        height *= 2
+        vtotal = vtotal * 2 + 1
+    return drm_timing(dict(width=width, height=height, htotal=htotal, vtotal=vtotal, clock=clock,
+                           vscan=0, flags=16 if data[17] & 0x80 else 0))
+
+
+def edid_text(raw):
+    return ''.join(chr(byte) for byte in raw.split(b'\n', 1)[0] if 32 <= byte <= 126).strip()
+
+
+DISPLAYID_FORMS = {
+    1: {
+        1: 'Test Structure',
+        2: 'Display Panel',
+        3: 'Monitor',
+        4: 'TV',
+        5: 'Repeater / Translator',
+        6: 'Direct Drive Monitor',
+    },
+    2: {
+        1: 'Test Structure',
+        2: 'Display',
+        3: 'TV',
+        4: 'Desktop Productivity Display',
+        5: 'Desktop Gaming Display',
+        6: 'Presentation Display',
+        7: 'Head-mounted VR Display',
+        8: 'Head-mounted AR Display',
+    },
+}
+
+
+def edid_display(raw):
+    model, form, timings = '', 'Display', []
+    displayid_size = base_timing_size = base_image_size = cta_size = None
+    for start, block in edid_blocks(raw):
+        descriptors = []
+        if start == 0:
+            if block[21] and block[22]:
+                base_image_size = (block[21] * 10, block[22] * 10)
+            descriptors = [block[i:i + 18] for i in range(54, 126, 18)]
+            model = next((name for data in descriptors if data[:5] == b'\0\0\0\xfc\0'
+                          and (name := edid_text(data[5:]))), '')
+        elif block[0] == 0x02 and 4 <= block[2] <= 109:
+            descriptors = [block[i:i + 18] for i in range(block[2], 110, 18)]
+        elif block[0] == 0x70 and (sections := list(displayid_blocks(block))):
+            form = DISPLAYID_FORMS.get(block[1] >> 4, {}).get(block[3], form)
+            for offset, tag, data in sections:
+                if tag in (0x00, 0x20) and len(data) >= 12:
+                    model = model or edid_text(data[12:12 + data[11]])
+                if tag in (0x01, 0x21) and len(data) >= 4 and displayid_size is None:
+                    width, height = struct.unpack_from('<HH', data)
+                    if width and height:
+                        unit = 1 if tag == 0x21 and block[offset + 1] & 0x80 else 0.1
+                        displayid_size = (width * unit, height * unit)
+                if tag in (0x03, 0x22):
+                    for offset in range(0, len(data) - 19, 20):
+                        entry = data[offset:offset + 20]
+                        width, hblank, _, _, height, vblank = struct.unpack_from('<6H', entry, 4)
+                        clock = (int.from_bytes(entry[:3], 'little') + 1) * (10 if tag == 0x03 else 1)
+                        timing = drm_timing(dict(width=width + 1, height=height + 1, htotal=width + hblank + 2,
+                                                 vtotal=height + vblank + 2, clock=clock,
+                                                 vscan=0, flags=16 if entry[3] & 0x10 else 0))
+                        if timing is not None:
+                            timings.append(timing)
+        for data in descriptors:
+            timing = edid_detailed_timing(data)
+            if timing is None:
+                continue
+            timings.append(timing)
+            width = data[12] | ((data[14] & 0xf0) << 4)
+            height = data[13] | ((data[14] & 0x0f) << 8)
+            if width and height:
+                if start == 0:
+                    base_timing_size = base_timing_size or (width, height)
+                else:
+                    cta_size = cta_size or (width, height)
+    return model, form, displayid_size or base_timing_size or base_image_size or cta_size, timings
+
+
+def display_sink(record):
+    edid = attribute(record, 'edid')
+    raw = base64.b64decode(value(edid, '')) if edid.get('encoding') == 'base64' else b''
+    model, form, size_mm, edid_modes = edid_display(raw)
+    connector = attribute(record, 'drm_connector')
+    modes = drm_advertised_timings(connector)
+    sources = connector['sources'] if modes else edid['sources']
+    modes = modes or edid_modes
+    if not modes:
+        return model, form, size_mm, unavailable('unknown', sources)
+
+    return model, form, size_mm, fact([format_display_timing(mode, True) for mode in modes], sources=sources)
 
 
 def video_state(record):
@@ -1448,7 +1623,7 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
             elif kind == 'bluetooth_controller' and attr != 'uevent':
                 record['attributes'][attr] = unavailable()
             else:
-                record["attributes"][attr] = fs.read(attr_base + "/" + attr)
+                record["attributes"][attr] = fs.read(attr_base + "/" + attr, binary=kind == 'display_output' and attr == 'edid')
         if live_devices and kind == 'net' and is_wlan(record):
             index_value = value(attribute(record, 'ifindex'), '')
             if index_value.isdecimal():
@@ -1931,6 +2106,40 @@ class CaptureSanitizer:
                 replacement = self.token('mac' + str(last - first), address)
                 body[first:last] = bytes.fromhex(replacement.replace(':', ''))
 
+    def edid(self, raw):
+        data = bytearray(base64.b64decode(raw))
+
+        def serial(start, end):
+            original = bytes(data[start:end])
+            replaced = self.token('serial', edid_text(original)).encode('ascii')
+            if self.mapping is not None and replaced != edid_text(original).encode('ascii'):
+                size = end - start
+                data[start:end] = replaced[:size].ljust(size, b' ')
+
+        def number(start):
+            original = data[start:start + 4]
+            replacement = self.token('hex8', original.hex())
+            data[start:start + 4] = bytes.fromhex(replacement)
+
+        for start, block in edid_blocks(data):
+            if start == 0:
+                number(12)
+                for offset in range(54, 126, 18):
+                    if block[offset:offset + 5] == b'\0\0\0\xff\0':
+                        serial(offset + 5, offset + 18)
+            elif block[0] == 0x70:
+                for offset, tag, section in displayid_blocks(block):
+                    payload = start + offset + 3
+                    if tag in (0x00, 0x20) and len(section) >= 12:
+                        number(payload + 5)
+                    elif tag == 0x0a:
+                        serial(payload, payload + len(section))
+                end = start + 5 + block[2]
+                if end < start + 127 and sum(block[1:5 + block[2] + 1]) % 256 == 0:
+                    data[end] = -sum(data[start + 1:end]) % 256
+            data[start + 127] = -sum(data[start:start + 127]) % 256
+        return base64.b64encode(data).decode('ascii')
+
     def fields(self, capture):
         self.attribute_facts, self.typed_facts = set(), set()
         for record in capture['facts']['records']:
@@ -1963,6 +2172,8 @@ class CaptureSanitizer:
                     item['value'] = self.ata(raw)
                 elif record['kind'] == 'pci' and key == 'config':
                     item['value'] = self.pci_config(raw)
+                elif record['kind'] == 'display_output' and key == 'edid' and item.get('encoding') == 'base64':
+                    item['value'] = self.edid(raw)
                 elif key in self.text_fields:
                     self.text(raw)
                     continue
@@ -2417,6 +2628,16 @@ def build_topology(capture):
             if kind == 'display_output':
                 node['io_direction'] = fact('Output', sources=[record.get('alias', record['path'])])
                 node['current_mode'] = display_mode(record)
+                status = value(attribute(record, 'status'))
+                if status == 'connected':
+                    model, form, size_mm, advertised_modes = display_sink(record)
+                    diagonal = f'{round(math.hypot(*size_mm) / 25.4, 1):g}″' if size_mm else ''
+                    title = ' · '.join(part for part in (model, diagonal) if part)
+                    add('display_sink', record['path'], parent=node['id'], label=title or form,
+                        model=model, title=title, form=form, size_mm=size_mm, advertised_modes=advertised_modes)
+                elif status == 'disconnected' and node['current_mode']['status'] == 'known':
+                    add('display_sink', record['path'], parent=node['id'], label='unconnected',
+                        title='unconnected', form='Display', unconnected=True)
             if kind == 'video_io':
                 state = video_state(record)
                 node['io_direction'] = state['direction']
@@ -2861,6 +3082,8 @@ def build_topology(capture):
         elif node['kind'] == 'wireless_ap':
             edge['kind'] = 'physical'
             edge.update(tx_rate=copy.deepcopy(node['radio_rates']['tx']), rx_rate=copy.deepcopy(node['radio_rates']['rx']))
+        elif node['kind'] == 'display_sink':
+            edge.update(kind='physical', display_mode=copy.deepcopy(parent['current_mode']))
         elif parent['kind'] == 'bluetooth_controller' and node['kind'] in ('input_event', 'bluetooth_audio'):
             edge['kind'] = 'physical'
         if edge["kind"] in ("physical", "unresolved"):
@@ -3469,11 +3692,9 @@ def identification_rows(node):
             label = 'Configured' + (' ' + item['direction'] if len(node['configured_formats']) > 1 and 'direction' in item else '')
             rows.append(label + ': ' + text(item))
     if node['kind'] == 'display_output':
-        rows.append('Current: ' + text(node['current_mode']))
-        for key, label in [('status', 'Status'), ('enabled', 'Enabled'), ('dpms', 'DPMS')]:
-            item = attribute(record, key)
-            if item['status'] != 'not_exposed':
-                rows.append(label + ': ' + text(item))
+        item = attribute(record, 'dpms')
+        if item['status'] != 'not_exposed':
+            rows.append('Display Power Management Signaling: ' + text(item))
     if node['kind'] in ('video_io', 'audio_pcm'):
         item = attribute(record, 'dev')
         if item['status'] != 'not_exposed':
@@ -3498,6 +3719,8 @@ def identification_rows(node):
 
 
 def node_title(node):
+    if node['kind'] == 'display_sink':
+        return node['title']
     if node['kind'] == 'display_output':
         return re.sub(r'^card\d+-', '', node['name'])
     if node['kind'] == 'audio_pcm':
@@ -3566,11 +3789,12 @@ def lvm_capacity_rows(node):
 
 
 DM_TABLE_CHAR_WIDTH = 6
+LIST_PREFIX = '• '
 
 
 def dm_table_lines(node):
     table = value(attribute(node.get('observations', {}), 'dm/table'), '')
-    wrapper = textwrap.TextWrapper(width=76, initial_indent='• ', subsequent_indent='  ',
+    wrapper = textwrap.TextWrapper(width=76, initial_indent=LIST_PREFIX, subsequent_indent='  ',
                                    break_on_hyphens=False)
     return [line for row in table.splitlines() for line in wrapper.wrap(row)]
 
@@ -3584,7 +3808,18 @@ def device_width(node):
     return max([CARD_WIDTH] + widths)
 
 
-def device_content(node):
+def device_content(node, show_list=True):
+    if node['kind'] == 'display_sink':
+        if node.get('unconnected'):
+            return {'rows': [], 'height': 38}
+        modes = value(node['advertised_modes'], [])
+        if modes and not show_list:
+            return {'rows': [], 'height': 38}
+        rows = [{'kind': 'display-mode', 'text': LIST_PREFIX + mode, 'y': 38 + index * 14}
+                for index, mode in enumerate(modes)]
+        if not rows:
+            rows.append({'kind': 'device-identification', 'text': 'Unknown', 'y': 38})
+        return {'rows': rows, 'height': rows[-1]['y'] + 13}
     if node.get('embedded_in'):
         return {'rows': [{'kind': 'partition-summary', 'text': partition_line(node), 'y': 15}], 'height': 22}
     title = node.get('address', node['name'])
@@ -3601,7 +3836,7 @@ def device_content(node):
     elif len(parts) > 1:
         rows.append({'kind': 'block-summary', 'text': ' · '.join('/dev/' + part for part in parts[1:]), 'y': y})
         y += 14
-    for line in dm_table_lines(node):
+    for line in dm_table_lines(node) if show_list else ():
         rows.append({'kind': 'dm-table', 'text': line, 'y': y})
         y += 14
     for detail in identification_rows(node):
@@ -3841,9 +4076,16 @@ def directional_rate_label(edge):
 
 
 def edge_gap(edge, nodes):
+    if 'display_mode' in edge:
+        return max(96, len(display_edge_label(edge)) * 6 + 48)
     if 'tx_rate' in edge and 'rx_rate' in edge:
         return max(COLUMN_GAP, len(directional_rate_label(edge)) * 6 + 40)
     return COLUMN_GAP if 'shared_link' in edge or pci_rate_labels(edge, nodes) else 72
+
+
+def display_edge_label(edge):
+    mode = edge['display_mode']
+    return value(mode, STATUS_TEXT.get(mode['status'], 'Unknown'))
 
 
 def frame_bounds(members, positions, kind, label=""):
@@ -4123,6 +4365,8 @@ def device_type(node):
         return ('Audio ' + direction if direction else 'Bluetooth audio'), 'rounded', '#685197'
     if kind == 'wireless_ap':
         return 'Access point', 'rounded', '#176b55'
+    if kind == 'display_sink':
+        return node['form'], 'rounded', '#685197'
     if kind in ('display_output', 'video_io', 'audio_card', 'audio_pcm', 'multimedia_controller'):
         title = {'display_output': 'Display output', 'video_io': 'Video device',
                  'audio_card': 'Audio card', 'multimedia_controller': 'Multimedia controller'}.get(kind)
@@ -4236,7 +4480,9 @@ button,input{font:inherit}button{cursor:pointer}.warning{background:#fff2c8;padd
 dialog{max-width:min(620px,calc(100vw - 64px));max-height:80dvh;overflow:auto;border:1px solid #94a3b8;border-radius:8px;padding:18px;color:inherit}dialog::backdrop{background:#0004}
 #viewport{flex:1;min-height:0;overflow:auto;border:1px solid #cbd5e1;background:#fafcfe;cursor:grab}
 #diagram{display:block;max-width:none}svg text{font-family:system-ui,sans-serif}.device-node{cursor:pointer;outline:none}
-svg text.dm-table{font-family:monospace}
+svg text.dm-table,svg text.display-mode{font-family:monospace}
+.device-node[data-collapsed="true"] > [data-list-row]{display:none}
+.device-node[data-collapsed="true"] > [data-list-row] ~ text:not([data-list-row]){transform:translateY(var(--list-offset))}
 .device-node:focus>.device-shape{stroke-width:3}.device-shape{stroke-width:1.5}.toggle{cursor:pointer}.edge{pointer-events:none}
 .edge-label{font-size:10px;fill:#475569}
 .frame-label{font-size:12px;font-weight:600}
@@ -4350,7 +4596,8 @@ function visiblePartitionRows(node,retained,collapsed){
  return (node.partition_rows||[]).filter(row=>!retained||retained.has(row.id));
 }
 function nodeHeight(id,retained,collapsed){
- const node=byId.get(id),rows=node.partition_rows||[];let height=data.nodeHeights[id];
+ const node=byId.get(id),rows=node.partition_rows||[];
+ let height=(!retained&&collapsed.has(id)?data.collapsedListHeights[id]:undefined)??data.nodeHeights[id];
  if(rows.length){const count=visiblePartitionRows(node,retained,collapsed).length;height+=-8-rows.length*26+(count?8+count*26:0);}
  return height;
 }
@@ -4404,7 +4651,9 @@ function relayout(){
  if(e.dataset.shape==='card')shape.setAttribute('points','0,0 '+(w-18)+',0 '+w+',18 '+w+','+h+' 0,'+h);
  else if(e.dataset.shape==='hexagon')shape.setAttribute('points','0,'+(h/2)+' 12,0 '+(w-12)+',0 '+w+','+(h/2)+' '+(w-12)+','+h+' 12,'+h);
  else shape.setAttribute('height',h);
- const toggle=e.querySelector('.toggle');if(toggle){const open=!!query||!collapsed.has(id);toggle.setAttribute('aria-expanded',String(open));toggle.querySelector('text').textContent=open?'−':'+';}}
+ const open=!!query||!collapsed.has(id);
+ if(id in data.collapsedListHeights)e.setAttribute('data-collapsed',String(!open));
+ const toggle=e.querySelector('.toggle');if(toggle){toggle.setAttribute('aria-expanded',String(open));toggle.querySelector('text').textContent=open?'−':'+';}}
  const trunks=volumeGroupTrunks(positions,!!query),bends=dependencyBends(positions,!!query);
  for(const [index,edge] of data.edges.entries()){const e=edgeElements[index],p=positions.get(edge.parent),q=positions.get(edge.child);if(edge.kind==='containment'){e.style.display='none';continue;}const shown=p&&q&&(query||!collapsed.has(edge.parent));e.style.display=shown?'':'none';if(!shown)continue;
  const sx=p.x+p.width,sy=p.y+p.height/2,tx=q.x,ty=q.y+q.height/2,bend=sx+Math.min(24,(tx-sx)/3);
@@ -4433,7 +4682,7 @@ for(const id of ['info','inspector']){const dialog=document.getElementById(id);l
  dialog.addEventListener('click',event=>{if(backdropDown&&event.target===dialog&&outside(event))dialog.close();backdropDown=false;});}
 
 document.getElementById('search').addEventListener('input',event=>{if(event.target.value.trim()){if(saved===null)saved=new Set(collapsed);}else if(saved!==null){collapsed=saved;saved=null;}relayout();});
-for(const [id,close]of [['expand',false],['collapse',true]])document.getElementById(id).onclick=()=>{document.getElementById('search').value='';saved=null;collapsed=new Set(close?data.nodes.filter(n=>(children.has(n.id)||n.partition_rows?.length||data.edges.some(e=>e.kind==='dependency'&&e.parent===n.id))).map(n=>n.id):[]);relayout();};
+for(const [id,close]of [['expand',false],['collapse',true]])document.getElementById(id).onclick=()=>{document.getElementById('search').value='';saved=null;collapsed=new Set(close?data.nodes.filter(n=>(children.has(n.id)||n.id in data.collapsedListHeights||n.partition_rows?.length||data.edges.some(e=>e.kind==='dependency'&&e.parent===n.id))).map(n=>n.id):[]);relayout();};
 document.getElementById('zoom-in').onclick=()=>{scale=Math.min(2,scale*1.25);resize();};
 document.getElementById('zoom-out').onclick=()=>{scale=Math.max(.04,scale/1.25);resize();};
 document.getElementById('fit').onclick=()=>{scale=Math.min(1,(viewport.clientWidth-16)/dimensions.width,(viewport.clientHeight-16)/dimensions.height);resize();viewport.scrollTo(0,0);};
@@ -4470,6 +4719,7 @@ def render_html(view):
                 f'hsl({(20 + i * 137.508) % 360:.1f},65%,94%)') for i in range(len(group_ids))]
     software_colors = {ident: palette[color_id] for ident, color_id in color_ids.items()}
     children = {e["parent"] for e in view["edges"]}
+    collapsed_list_heights = {}
     positions = diagram_layout(view)
     frames = diagram_groups(view, positions)
     width = max(p["x"] + p["width"] for p in positions.values()) + DIAGRAM_MARGIN
@@ -4526,14 +4776,16 @@ def render_html(view):
         geometry = (dependency_geometry(edge, positions, bend) if edge['kind'] == 'dependency'
                     else edge_geometry(positions[parent['id']], positions[child['id']]))
         out.append('<g class="edge" data-edge-id="' + str(edge_index) + '" data-parent="' + esc(parent["id"]) + '" data-child="' + esc(child["id"]) + '" data-edge-kind="' + edge["kind"] + '"' + (' style="display:none"' if edge['kind'] == 'containment' else '') + '>')
-        dashed = ' stroke-dasharray="2 4"' if edge['kind'] != 'physical' else ''
+        dashed = ' stroke-dasharray="2 4"' if edge['kind'] != 'physical' or child.get('unconnected') else ''
         line_color = (software_colors.get(child['id'], (device_type(child)[2],))[0]
                       if edge['kind'] == 'dependency' else speed_color(edge['current_rate']))
         out.append('<path class="link-stroke" d="' + geometry['paths'][0] + '" fill="none" stroke="' + line_color + '" stroke-width="2"' + dashed + '/>')
         label = format_rate(edge['current_rate'])
         if edge['kind'] == 'physical' and child['kind'] == 'pci':
             label = native_rate(child) if 'inconsistent' not in edge else 'Unknown (ends disagree)'
-        if 'tx_rate' in edge and 'rx_rate' in edge:
+        if 'display_mode' in edge:
+            lines = [display_edge_label(edge)]
+        elif 'tx_rate' in edge and 'rx_rate' in edge:
             lines = [directional_rate_label(edge)]
         else:
             lines = [] if edge['current_rate']['status'] == 'not_applicable' else textwrap.wrap(label, width=29, break_long_words=False, break_on_hyphens=False)
@@ -4547,6 +4799,12 @@ def render_html(view):
     out.append('</g><g class="devices">')
     for i, node in enumerate(view["nodes"]):
         p = positions[node["id"]]
+        rows = device_content(node)['rows']
+        list_rows = sum(row['kind'] in ('dm-table', 'display-mode') for row in rows)
+        if list_rows:
+            collapsed_list_heights[node['id']] = device_content(node, show_list=False)['height']
+        can_collapse = node['id'] in children or list_rows > 0
+        list_style = f' style="--list-offset:{-14 * list_rows}px"' if list_rows else ''
         badge, shape, outline = device_type(node)
         if node.get('embedded_in'):
             shape = 'rectangle'
@@ -4554,9 +4812,9 @@ def render_html(view):
         background = '#fff' if group is None else f'hsl({group * 137.508 % 360:.1f},45%,92%)'
         if node['id'] in software_colors:
             outline, background = software_colors[node['id']]
-        out.append('<g id="node-' + str(i) + '" class="device-node" role="button" tabindex="0" data-node-id="' + esc(node["id"]) + '" data-kind="' + node["kind"] + '" data-shape="' + shape + '" transform="translate(' + str(p["x"]) + ' ' + str(p["y"]) + ')"><title>' + esc(badge + ': ' + node["label"]) + '</title>')
+        out.append('<g id="node-' + str(i) + '" class="device-node" role="button" tabindex="0" data-node-id="' + esc(node["id"]) + '" data-kind="' + node["kind"] + '" data-shape="' + shape + '"' + list_style + ' transform="translate(' + str(p["x"]) + ' ' + str(p["y"]) + ')"><title>' + esc(badge + ': ' + node["label"]) + '</title>')
         attrs = ' class="device-shape" fill="' + background + '" stroke="' + outline + '"'
-        if node.get('software') or node.get('embedded_in'):
+        if node.get('software') or node.get('embedded_in') or node.get('unconnected'):
             attrs += ' stroke-dasharray="2 4"'
         w, h = p['width'], p['height']
         if shape == 'hexagon':
@@ -4572,11 +4830,14 @@ def render_html(view):
             out.append('<text x="14" y="19" font-size="11" font-weight="700" fill="' + outline + '"' + badge_fit + '>' + esc(badge) + '</text>')
             title = node_title(node)
             title_x = 14 + badge_width + 10
-            title_width = w - title_x - (30 if node['id'] in children else 14)
+            title_width = w - title_x - (30 if can_collapse else 14)
             title_fit = (' textLength="' + str(title_width) + '" lengthAdjust="spacingAndGlyphs"') if len(title) * 6 > title_width else ''
-            decoration = ' text-decoration="line-through"' if node.get('missing_extent') else ''
+            disabled_output = (node['kind'] == 'display_output'
+                               and value(attribute(node['observations'], 'enabled')) == 'disabled')
+            struck_through = node.get('missing_extent') or node.get('unconnected') or disabled_output
+            decoration = ' text-decoration="line-through"' if struck_through else ''
             out.append('<text x="' + str(title_x) + '" y="19" font-size="10" fill="#334155"' + title_fit + decoration + '>' + esc(title) + '</text>')
-        for row in device_content(node)['rows']:
+        for row in rows:
             detail = row['text']
             summary = row['kind'] == 'summary'
             color = (outline if node.get('software') else speed_color(node['current_rate'])) if summary else '#475569'
@@ -4585,8 +4846,9 @@ def render_html(view):
             row_x = 6 if node.get('embedded_in') else 14
             table_style = (f' xml:space="preserve" textLength="{len(detail) * DM_TABLE_CHAR_WIDTH}"'
                            ' lengthAdjust="spacingAndGlyphs"' if table else '')
-            out.append('<text class="' + row['kind'] + '" x="' + str(row_x) + '" y="' + str(row['y']) + '" font-size="' + ('12' if summary else '10') + '" fill="' + color + '"' + table_style + '><title>' + esc(detail) + '</title>' + esc(display) + '</text>')
-        if node['id'] in children:
+            list_attr = ' data-list-row=""' if row['kind'] in ('dm-table', 'display-mode') else ''
+            out.append('<text class="' + row['kind'] + '" x="' + str(row_x) + '" y="' + str(row['y']) + '" font-size="' + ('12' if summary else '10') + '" fill="' + color + '"' + table_style + list_attr + '><title>' + esc(detail) + '</title>' + esc(display) + '</text>')
+        if can_collapse:
             compact = bool(node.get('embedded_in'))
             cx, cy, radius = w - (11 if compact else 15), 11 if compact else 15, 7 if compact else 10
             out.append('<g class="toggle" role="button" tabindex="0" aria-label="Toggle branch" aria-expanded="true"><circle cx="' + str(cx) + '" cy="' + str(cy) + '" r="' + str(radius) + '" fill="white" stroke="' + outline + '"/><text x="' + str(cx) + '" y="' + str(cy + 4) + '" text-anchor="middle" font-size="' + ('12' if compact else '14') + '">−</text></g>')
@@ -4597,6 +4859,7 @@ def render_html(view):
     payload = {'showInfo': capture['effective_uid'] != 0 or bool(diagnostics),
                'edgeGaps': {e['child']: edge_gap(e, nodes) for e in view['edges']},
                'nodeHeights': {n['id']: positions[n['id']]['height'] for n in view['nodes']},
+               'collapsedListHeights': collapsed_list_heights,
                'nodeWidths': {n['id']: positions[n['id']]['width'] for n in view['nodes']}, 'nodes': view['nodes'], 'edges': view['edges'], 'frames': frames,
                'hardwareFrames': diagram_groups({'nodes': [n for n in view['nodes'] if not n.get('software')]}, positions),
                'hardwarePositions': {n['id']: positions[n['id']] for n in view['nodes'] if not n.get('software')}, 'diagnostics': diagnostics, 'diagnosticTargets': detail_targets,

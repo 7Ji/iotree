@@ -1,9 +1,12 @@
 """Read-only multimedia queries and interpretation with synthetic kernel data."""
 import base64
+import ctypes
 import errno
+import io as streams
 import os
 import struct
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import iotree as io
@@ -47,7 +50,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(mode['value'], '1920×1080 @ 60 Hz')
         item['attributes']['drm_crtc'] = io.unavailable('permission_denied', ['dev/dri/card0/DRM_IOCTL_MODE_GETCRTC'])
         self.assertEqual(io.display_mode(item)['status'], 'permission_denied')
-        item['attributes']['status'] = io.fact('disconnected')
+        item['attributes']['enabled'] = io.fact('disabled')
         self.assertEqual(io.display_mode(item)['status'], 'inactive')
 
     def test_drm_refresh_flags_and_unbound_encoder(self):
@@ -82,8 +85,14 @@ class MediaTests(unittest.TestCase):
         def ioctl(fd, request, buffer, mutate):
             calls.append(request & 255)
             if request & 255 == 0xa7:
-                self.assertEqual(struct.unpack_from('=I', buffer, 32)[0], 1)
-                self.assertNotEqual(struct.unpack_from('=Q', buffer, 8)[0], 0)
+                capacity = 1 if len(calls) == 1 else 2
+                self.assertEqual(struct.unpack_from('=I', buffer, 32)[0], capacity)
+                pointer = struct.unpack_from('=Q', buffer, 8)[0]
+                self.assertNotEqual(pointer, 0)
+                if capacity == 2:
+                    modes = bytes(range(136))
+                    ctypes.memmove(pointer, modes, len(modes))
+                struct.pack_into('=I', buffer, 32, 2)
                 struct.pack_into('=I', buffer, 44, 7)
             elif request & 255 == 0xa6:
                 struct.pack_into('=I', buffer, 8, 8)
@@ -93,8 +102,82 @@ class MediaTests(unittest.TestCase):
                 self.fail('Unexpected ioctl')
         with patch.object(queries, 'open_device', return_value=10), patch('os.close'), patch('fcntl.ioctl', side_effect=ioctl):
             attrs = queries.display('card0', 12, io.fact('226:0'))
-        self.assertEqual(calls, [0xa7, 0xa6, 0xa1])
+        self.assertEqual(calls, [0xa7, 0xa7, 0xa6, 0xa1])
         self.assertEqual(io.query_data(attrs['drm_connector']), {'encoder_id': 7})
+        self.assertEqual(base64.b64decode(attrs['drm_connector']['mode_buffer']), bytes(range(136)))
+
+    def test_connected_display_renders_model_mode_link_and_advertised_modes(self):
+        owner = pci()
+        path = owner['path'] + '/drm/card0/'
+        connected = record('display_output', 'card0-DP-1', path + 'card0-DP-1',
+                           status='connected', enabled='enabled', dpms='On')
+        disconnected = record('display_output', 'card0-DP-2', path + 'card0-DP-2',
+                              status='disconnected', enabled='disabled')
+        unbound = record('display_output', 'card0-DP-3', path + 'card0-DP-3',
+                         status='disconnected', enabled='disabled')
+        edid = bytearray(128)
+        edid[:8] = bytes.fromhex('00 ff ff ff ff ff ff 00')
+        edid[21:23] = bytes([60, 33])
+        edid[54:72] = bytes.fromhex('00 00 00 fc 00') + b'Panel Test\n  '
+        edid[127] = -sum(edid) % 256
+        connector = query({'encoder_id': 2})
+        raw = bytearray(base64.b64decode(connector['value']))
+        struct.pack_into('<I', raw, 32, 2)
+        connector['value'] = base64.b64encode(raw).decode()
+        modes = bytearray(2 * io.DRM_MODE_SIZE)
+        for start, (width, height, htotal, vtotal, clock) in enumerate(
+                [(3840, 2160, 4400, 2250, 237600), (1920, 1080, 2200, 1125, 594000)]):
+            fields = dict(width=width, height=height, htotal=htotal, vtotal=vtotal,
+                          clock=clock, flags=0, vscan=0)
+            for key, (position, fmt) in io.DRM_MODE_FIELDS.items():
+                struct.pack_into('<' + fmt, modes, start * io.DRM_MODE_SIZE + position, fields[key])
+        connector['mode_buffer'] = base64.b64encode(modes).decode()
+        connected['attributes'].update(
+            edid=io.fact(base64.b64encode(edid).decode(), encoding='base64'),
+            drm_connector=connector, drm_encoder=query({'crtc_id': 3}),
+            drm_crtc=query(dict(mode_valid=1, width=1920, height=1080, htotal=2200,
+                                vtotal=1125, clock=148500, flags=0, vscan=0)))
+        disconnected['attributes'].update(
+            {key: connected['attributes'][key] for key in ('drm_connector', 'drm_encoder', 'drm_crtc')})
+        output = streams.StringIO()
+        records = [owner, connected, disconnected, unbound]
+        with patch.object(io, 'collect', return_value=capture(records, root=True)), redirect_stdout(output):
+            self.assertEqual(io.main([]), 0)
+        document = output.getvalue()
+        self.assertEqual(document.count('data-kind="display_sink"'), 2)
+        self.assertEqual(document.count('>1920×1080 @ 60 Hz</tspan>'), 2)
+        self.assertIn('>Panel Test · 27″</text>', document)
+        self.assertIn('>• 3840×2160 @ 24 Hz</text>', document)
+        self.assertIn('>• 1920×1080 @ 240 Hz</text>', document)
+        self.assertNotIn('>Current: 1920×1080 @ 60 Hz</text>', document)
+        self.assertRegex(document, r'text-decoration="line-through">unconnected</text>\s*</g>')
+        self.assertIn('>Display Power Management Signaling: On</text>', document)
+        self.assertIn('text-decoration="line-through">DP-2</text>', document)
+        self.assertNotIn('text-decoration="line-through">DP-1</text>', document)
+        self.assertNotIn('>Enabled:', document)
+        self.assertNotIn('>Status:', document)
+
+    def test_displayid_product_labels_use_the_extension_version(self):
+        owner = pci()
+        outputs = []
+        for index, (revision, product) in enumerate(((0x13, 5), (0x20, 5), (0x21, 8)), 1):
+            name = 'card0-DP-' + str(index)
+            output = record('display_output', name, owner['path'] + '/drm/card0/' + name, status='connected')
+            edid = bytearray(256)
+            edid[:8] = bytes.fromhex('00 ff ff ff ff ff ff 00')
+            edid[126] = 1
+            edid[127] = -sum(edid[:127]) % 256
+            tag = 0x7f if revision < 0x20 else 0x7e
+            edid[128:139] = bytes([0x70, revision, 6, product, 0, tag, 0, 3, 0, 0, 0])
+            edid[139] = -sum(edid[129:139]) % 256
+            edid[255] = -sum(edid[128:255]) % 256
+            output['attributes']['edid'] = io.fact(base64.b64encode(edid).decode(), encoding='base64')
+            outputs.append(output)
+        rendered = streams.StringIO()
+        with patch.object(io, 'collect', return_value=capture([owner, *outputs], root=True)), redirect_stdout(rendered):
+            self.assertEqual(io.main([]), 0)
+        for label in ('Repeater / Translator', 'Desktop Gaming Display', 'Head-mounted AR Display'):
+            self.assertIn('>' + label + '</text>', rendered.getvalue())
 
     def test_video_queries_only_getters_and_correct_stream_types(self):
         queries = io.DeviceQueries([], '/selected-dev')

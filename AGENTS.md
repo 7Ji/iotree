@@ -20,3 +20,8 @@
   more than a new index
 - `tests/` is the test directory. Only test the main executable alone. Checking
   for documentation should only be in-session action, never as a test case here.
+- If user strated a session with an exact command to create a review batch,
+  consider user "does not know" how to review stuffs outside the path already
+  being used, and do not create uniquely named / temporary reviews, just re-create
+  the review if needed; other /tmp or alike leftovers are also considered harmful
+  by the user and they WILL nuke them before you read them back
