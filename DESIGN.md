@@ -507,12 +507,14 @@ and devices, `speed` is the negotiated rate on the physical edge.
 
 Preserve SCSI hosts and meaningful targets/LUNs, including empty controller
 rows. Associate block names with the transport row without adding a duplicate
-disk. SCSI describes the kernel
-device model and does not prove a physical transport. Use `SATA device`, `SAS
-device`, or `USB storage` only when ATA-port, SAS, or USB ancestry establishes
-it; otherwise use `SCSI device`. Do not infer media interface behind a USB
-enclosure. Namespace, LUN, and area ownership is logical and carries no
-controller PCI rate. Do not invent physical disks hidden by hardware RAID.
+disk. Use `SATA device`, `SAS device`, or `USB storage` when ATA-port, SAS, or
+USB ancestry establishes the transport. Render the incoming edge from a SCSI
+target to a generic `SCSI device` as physical. Omit its speed label when the
+negotiated link rate is unavailable. The generic
+label identifies the kernel device model. USB and SAS LUN ownership is logical
+and the transport edge carries the link rate. Namespace and area ownership is
+logical. Do not infer media interface behind a USB enclosure, use a controller
+PCI rate for a SCSI device link, or invent disks hidden by hardware RAID.
 
 ### SATA
 

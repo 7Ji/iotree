@@ -3150,6 +3150,9 @@ def build_topology(capture):
             edge["kind"] = "physical"
         elif node["id"] in sata_ports or (parent["kind"], node["kind"]) == ("mmc_host", "mmc_card"):
             edge["kind"] = "physical"
+        elif parent['kind'] == 'scsi_target' and node.get('transport') == 'SCSI':
+            edge['kind'] = 'physical'
+            node['current_rate'] = unavailable()
         elif node['kind'] in ('sas_port', 'sas_expander'):
             edge['kind'] = 'physical' if node['kind'] == 'sas_port' else 'unresolved'
         elif node['kind'] == 'wireless_ap':
@@ -4876,6 +4879,9 @@ def render_html(view):
             lines = [display_edge_label(edge)]
         elif 'tx_rate' in edge and 'rx_rate' in edge:
             lines = [directional_rate_label(edge)]
+        elif (parent['kind'] == 'scsi_target' and child.get('transport') == 'SCSI'
+              and edge['current_rate']['status'] != 'known'):
+            lines = []
         else:
             lines = [] if edge['current_rate']['status'] == 'not_applicable' else textwrap.wrap(label, width=29, break_long_words=False, break_on_hyphens=False)
         out.append('<text class="edge-label" transform="translate(' + str(geometry["label_x"]) + ' ' + str(geometry["label_y"]) + ')">')

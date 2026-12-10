@@ -534,6 +534,31 @@ class RegressionTests(unittest.TestCase):
         self.assertIn('>3 Gb/s</tspan>', result.stdout)
         self.assertIn('/dev/sda: 1.00 GiB', result.stdout)
 
+    def test_scsi_replay_omits_unavailable_rate_from_physical_device_edge(self):
+        controller = pci(current_link_speed='8 GT/s PCIe', current_link_width='4')
+        host = controller['path'] + '/host0'
+        target = host + '/target0:0:0'
+        device = target + '/0:0:0:0'
+        records = [controller, record('scsi_host', 'host0', host),
+                   record('scsi_device', '0:0:0:0', device)]
+        result = subprocess.run(['./iotree.py', '--replay', '/dev/stdin'],
+                                input=json.dumps(capture(records)), text=True,
+                                capture_output=True, timeout=15, check=True)
+        payload = re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                            result.stdout, re.S)
+        diagram = json.loads(payload[1])
+        target_id = 'scsi_target:' + target
+        device_id = 'scsi_device:' + device
+        edges = {edge['child']: edge for edge in diagram['edges']}
+        self.assertEqual(edges[target_id]['kind'], 'logical')
+        self.assertEqual(edges[device_id]['parent'], target_id)
+        self.assertEqual(edges[device_id]['kind'], 'physical')
+        self.assertEqual(edges[device_id]['current_rate']['status'], 'not_exposed')
+        connection = re.search(r'data-child="' + re.escape(device_id) + r'"[^>]*>(.*?)</g>',
+                               result.stdout, re.S)
+        self.assertNotIn('stroke-dasharray', connection[1])
+        self.assertNotIn('<tspan', connection[1])
+
     def test_rootless_warning_stays_in_info_dialog(self):
         document = io.render_html(io.build_topology(capture()))
         self.assertEqual(document.count(io.ROOTLESS_WARNING), 1)
