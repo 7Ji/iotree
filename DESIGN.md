@@ -516,9 +516,11 @@ controller PCI rate. Do not invent physical disks hidden by hardware RAID.
 
 ### SATA
 
-Retain ATA ports, including empty ports. Collapse one-to-one libata host/target
-containers so an ATA port connects directly to its disk. Use negotiated rates,
-exposed PHY limits, and valid ATA IDENTIFY capabilities. Configured speed
+Retain ATA ports and their observed SCSI hosts, including those without
+devices. Place SATA devices under their SCSI targets using the SCSI hierarchy.
+Render the edges into the host and target as logical and show the physical SATA
+link on the edge into the device, using the ATA port's negotiated rate and PHY
+limit and the device's valid ATA IDENTIFY capabilities. Configured speed
 limits are separate from hardware maxima. Decode model, serial, and firmware
 from readable IDENTIFY words.
 

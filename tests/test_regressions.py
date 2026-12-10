@@ -493,6 +493,47 @@ class RegressionTests(unittest.TestCase):
         node = next(n for n in view['nodes'] if n['kind'] == 'scsi_device')
         self.assertIn('Model: IDENTIFY MODEL', io.identification_rows(node))
 
+    def test_sata_replay_retains_scsi_hierarchy_and_link_rate(self):
+        controller = 'devices/platform/sata'
+        port = controller + '/ata1'
+        host = port + '/host0'
+        target = host + '/target0:0:0'
+        device = target + '/0:0:0:0'
+        empty_port = controller + '/ata2'
+        empty_host = empty_port + '/host1'
+        records = [
+            record('ata_port', 'ata1', port + '/ata_port/ata1'),
+            record('ata_port', 'ata2', empty_port + '/ata_port/ata2'),
+            record('ata_link', 'link1', port + '/link1/ata_link/link1',
+                   sata_spd='3.0 Gbps', hw_sata_spd_limit='6.0 Gbps'),
+            record('scsi_host', 'host0', host + '/scsi_host/host0'),
+            record('scsi_host', 'host1', empty_host + '/scsi_host/host1'),
+            record('scsi_device', '0:0:0:0', device + '/scsi_device/0:0:0:0'),
+            record('block', 'sda', device + '/block/sda', size='2097152'),
+        ]
+        result = subprocess.run(['./iotree.py', '--replay', '/dev/stdin'],
+                                input=json.dumps(capture(records)), text=True,
+                                capture_output=True, timeout=15, check=True)
+        payload = re.search(r'<script id="diagram-data" type="application/json">(.*?)</script>',
+                            result.stdout, re.S)
+        diagram = json.loads(payload[1])
+        nodes = {node['sysfs_path']: node for node in diagram['nodes']}
+        edges = {edge['child']: edge for edge in diagram['edges']}
+        for parent_path, child_path, kind in (
+            (port, host, 'scsi_host'), (host, target, 'scsi_target'),
+            (empty_port, empty_host, 'scsi_host'), (target, device, 'scsi_device'),
+        ):
+            child = nodes[child_path]
+            self.assertEqual(child['kind'], kind)
+            self.assertEqual(child['parent'], nodes[parent_path]['id'])
+            self.assertEqual(edges[child['id']]['kind'], 'physical' if child_path == device else 'logical')
+        self.assertFalse(any(node['parent'] == nodes[empty_host]['id'] for node in diagram['nodes']))
+        link = edges[nodes[device]['id']]
+        self.assertEqual(link['current_rate']['value'], 3_000_000_000)
+        self.assertEqual(link['parent_max_rate']['value'], 6_000_000_000)
+        self.assertIn('>3 Gb/s</tspan>', result.stdout)
+        self.assertIn('/dev/sda: 1.00 GiB', result.stdout)
+
     def test_rootless_warning_stays_in_info_dialog(self):
         document = io.render_html(io.build_topology(capture()))
         self.assertEqual(document.count(io.ROOTLESS_WARNING), 1)

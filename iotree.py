@@ -2820,8 +2820,6 @@ def build_topology(capture):
         port["link_observations"] = record
 
     for record in by_kind["scsi_host"]:
-        if nearest(record["path"], {"ata_port"}) != "system":
-            continue
         parent = nearest(record["path"])
         if parent == "system":
             parent = controller(record["path"])
@@ -2866,15 +2864,15 @@ def build_topology(capture):
                     node[field] = (unavailable(missing['status'], sources) if missing is not None else
                                    fact(sum(value(r) for r in readings), sources=sources,
                                         basis='explicit SAS port PHY membership'))
+    sata_ports = {}
     for record in by_kind["scsi_device"]:
         path = record["path"]
         ata = nearest(path, {"ata_port"})
-        parent = ata if ata != "system" else nearest(path)
-        if ata == "system":
-            match = re.search(r"^(.*?/target[^/]+)/", path)
-            if match:
-                target_path = match[1]
-                parent = add("scsi_target", target_path.rsplit("/", 1)[-1], target_path, nearest(target_path))["id"]
+        parent = nearest(path)
+        match = re.search(r"^(.*?/target[^/]+)/", path)
+        if match:
+            target_path = match[1]
+            parent = add("scsi_target", target_path.rsplit("/", 1)[-1], target_path, nearest(target_path))["id"]
         label = " ".join(filter(None, [record["name"], value(attribute(record, "vendor")), value(attribute(record, "model"))]))
         node = add("scsi_device", record["name"], path, parent, label, observations=record)
         transport_owner = nearest(path, {'usb', 'ata_port', 'sas_port', 'sas_phy', 'sas_expander'})
@@ -2883,10 +2881,12 @@ def build_topology(capture):
                              'SATA' if transport_kind == 'ata_port' else
                              'SAS' if transport_kind in ('sas_port', 'sas_phy', 'sas_expander') else 'SCSI')
         if ata != "system":
-            node["current_rate"] = copy.deepcopy(nodes[ata]["current_rate"])
+            port = nodes[ata]
+            sata_ports[node["id"]] = port
+            node["current_rate"] = copy.deepcopy(port["current_rate"])
             node["max_rate"] = unavailable()
             for device in by_kind["ata_device"]:
-                if device["path"].startswith(nodes[ata]["sysfs_path"] + "/"):
+                if device["path"].startswith(port["sysfs_path"] + "/"):
                     identity = attribute(device, "id")
                     node['ata_identity'] = {key: copy.deepcopy(identity) if identity['status'] != 'known'
                                             else unavailable('unknown', identity['sources'])
@@ -3148,7 +3148,7 @@ def build_topology(capture):
                 edge["kind"] = "unresolved"
         elif node['kind'] == 'usb' and not node['root_hub']:
             edge["kind"] = "physical"
-        elif (parent["kind"], node["kind"]) in (("ata_port", "scsi_device"), ("mmc_host", "mmc_card")):
+        elif node["id"] in sata_ports or (parent["kind"], node["kind"]) == ("mmc_host", "mmc_card"):
             edge["kind"] = "physical"
         elif node['kind'] in ('sas_port', 'sas_expander'):
             edge['kind'] = 'physical' if node['kind'] == 'sas_port' else 'unresolved'
@@ -3161,7 +3161,7 @@ def build_topology(capture):
             edge['kind'] = 'physical'
         if edge["kind"] in ("physical", "unresolved"):
             edge.update(current_rate=copy.deepcopy(node["current_rate"]),
-                        parent_max_rate=copy.deepcopy(parent["max_rate"]),
+                        parent_max_rate=copy.deepcopy(sata_ports.get(node["id"], parent)["max_rate"]),
                         device_max_rate=copy.deepcopy(node["max_rate"]))
             if edge["kind"] == "unresolved":
                 edge["current_rate"] = unavailable("unknown", node["current_rate"]["sources"])
