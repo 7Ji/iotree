@@ -3273,10 +3273,34 @@ def build_topology(capture):
         pvs = []
         collection_errors.append(unavailable('read_error', report['sources'], error=str(exc)))
     add_dependencies(capture, ordered, edges, records, pvs)
+    retain_hardware_connections(ordered, edges)
     embed_partitions(ordered, edges)
     return {"summary": {"pci_domains": sorted({n["address"].split(":")[0] for n in ordered if n["kind"] == "pci_root"})},
             "nodes": ordered, "edges": edges, "capture": {k: v for k, v in capture.items() if k != "facts"},
             "collection_errors": collection_errors}
+
+
+def retain_hardware_connections(nodes, edges):
+    annotations = {n['id'] for n in nodes if n['kind'] in ('system', 'unavailable_devices')}
+    reachable = {n['id'] for n in nodes
+                 if n['id'] not in annotations and n['kind'] != 'pci_root'
+                 and not n.get('software') and not n.get('unconnected')
+                 and n['sysfs_path'] and not n['sysfs_path'].startswith('devices/virtual/')}
+    neighbors = {}
+    for edge in edges:
+        parent, child = edge['parent'], edge['child']
+        if parent not in annotations and child not in annotations:
+            neighbors.setdefault(parent, []).append(child)
+            neighbors.setdefault(child, []).append(parent)
+    pending = list(reachable)
+    while pending:
+        for peer in neighbors.get(pending.pop(), ()):
+            if peer not in reachable:
+                reachable.add(peer)
+                pending.append(peer)
+    reachable.update(annotations)
+    nodes[:] = [node for node in nodes if node['id'] in reachable]
+    edges[:] = [edge for edge in edges if edge['parent'] in reachable and edge['child'] in reachable]
 
 
 def add_dependencies(capture, nodes, edges, records, pvs):
@@ -3405,6 +3429,9 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         partition = value(attribute(record, 'partition'))
         kind = ('bcache_device' if is_bcache(record) else 'raid_array' if level else 'partition' if partition else
                 'mapped_block' if 'dm/name' in record['attributes'] else 'software_block')
+        if (kind == 'software_block' and path.startswith('devices/virtual/block/')
+                and re.fullmatch(r'1:[0-9]+', value(attribute(record, 'dev'), ''))):
+            kind = 'ram_disk'
         add(ident, kind, value(attribute(record, 'dm/name')) or record['name'], record)
         expanding.add(path)
         if partition:
@@ -3479,7 +3506,7 @@ def add_dependencies(capture, nodes, edges, records, pvs):
         node['label'], node['current_rate'] = network_link_summary(record)
         return ident
 
-    relations, neighbors = set(), {}
+    relations = set()
     for path, record in sorted(nets.items()):
         master = value(record['links'].get('master', {}))
         if master in nets:
@@ -3488,18 +3515,8 @@ def add_dependencies(capture, nodes, edges, records, pvs):
             for key, item in record['links'].items():
                 if key.startswith('lower_') and value(item) in nets:
                     relations.add((value(item), path))
-    for provider, consumer in relations:
-        neighbors.setdefault(provider, set()).add(consumer)
-        neighbors.setdefault(consumer, set()).add(provider)
-    reachable, pending = set(hardware_nets), list(hardware_nets)
-    while pending:
-        for peer in neighbors.get(pending.pop(), ()):
-            if peer not in reachable:
-                reachable.add(peer)
-                pending.append(peer)
     for provider, consumer in sorted(relations):
-        if provider in reachable:
-            connect(net(provider), net(consumer))
+        connect(net(provider), net(consumer))
 
     by_id = {n['id']: n for n in nodes}
     incoming = {}
@@ -3567,12 +3584,29 @@ def place_partition_rows(node, positions, retained=None, collapsed=()):
 PV_CLEARANCE = 32
 
 
+def orphan_anchors(ident, incoming, outgoing, nodes, positions):
+    consumers = outgoing.get(ident, [])
+    anchors = {peer for child in consumers for peer in incoming[child] if peer in positions}
+    for pv in consumers:
+        if nodes[pv]['kind'] != 'physical_volume':
+            continue
+        for vg in outgoing.get(pv, []):
+            for peer in incoming[vg]:
+                if peer == pv or nodes[peer]['kind'] != 'physical_volume':
+                    continue
+                for block in incoming.get(peer, []):
+                    if block in positions:
+                        anchors.add(nodes[block].get('embedded_in', block))
+    return sorted(anchors)
+
+
 def dependency_positions(nodes, edges, positions, heights, margin, width, gap, row_gap,
                          retained=None, collapsed=(), titles=()):
-    incoming = {}
+    incoming, outgoing = {}, {}
     for edge in edges:
         if edge['kind'] == 'dependency':
             incoming.setdefault(edge['child'], []).append(edge['parent'])
+            outgoing.setdefault(edge['parent'], []).append(edge['child'])
     by_id = {n['id']: n for n in nodes}
     pending = {n['id']: n for n in nodes if n.get('software') and not n.get('embedded_in')
                and (retained is None or n['id'] in retained)}
@@ -3589,10 +3623,7 @@ def dependency_positions(nodes, edges, positions, heights, margin, width, gap, r
             if parents and not visible:
                 continue
             if not parents:
-                consumers = {e['child'] for e in edges
-                             if e['kind'] == 'dependency' and e['parent'] == ident}
-                visible = sorted({e['parent'] for e in edges
-                                  if e['child'] in consumers and e['parent'] in positions})
+                visible = orphan_anchors(ident, incoming, outgoing, by_id, positions)
             x = (max([margin - gap] + [positions[p]['x'] + positions[p]['width'] for p in visible]) + gap
                  if parents else max([margin] + [positions[p]['x'] for p in visible]))
             if parents and pending[ident]['kind'] == 'physical_volume':
@@ -4509,7 +4540,8 @@ def device_type(node):
         return 'Partition', 'rounded', '#7b4797'
     if node.get('software'):
         title = {'bcache_device': 'bcache', 'raid_array': 'RAID array', 'physical_volume': 'LVM PV', 'volume_group': 'LVM VG',
-                 'logical_volume': 'LVM LV', 'partition': 'Partition', 'mapped_block': 'Device mapper', 'software_block': 'Block device'}.get(kind)
+                 'logical_volume': 'LVM LV', 'partition': 'Partition', 'mapped_block': 'Device mapper',
+                 'software_block': 'Block device', 'ram_disk': 'RAM disk'}.get(kind)
         if node.get('thin_pool'):
             title = 'LVM Thin Pool'
         if kind == 'raid_array':
@@ -4575,7 +4607,7 @@ def device_type(node):
         return ('USB storage' if transport == 'USB' else transport + ' device'), 'rectangle', '#7b4797'
     if kind in ("nvme_namespace", "nvme_reference", "flash", "block_device", "virtio_block"):
         return {"nvme_namespace": "NVMe namespace", "nvme_reference": "NVMe reference",
-                "flash": "Flash", "block_device": "Block", "virtio_block": "VirtIO block"}[kind], "rectangle", "#7b4797"
+                "flash": "Flash", "block_device": "Block device", "virtio_block": "VirtIO block"}[kind], "rectangle", "#7b4797"
     return {"system": "System", "pci_root": "PCI Root", "pci_controller": "PCI host controller", "usb_controller": "USB controller", "usb_gadget": "USB gadget", "mmc_host": "SD/MMC host",
             "ata_port": "SATA port", "scsi_host": "SCSI host", "scsi_target": "SCSI target",
             "storage_controller": "Storage controller", 'sas_phy': 'SAS PHY', 'sas_port': 'SAS port',
@@ -4776,6 +4808,22 @@ function placeEmbedded(node,positions,retained,collapsed){
  const p=positions.get(node.id),placed=[],rows=visiblePartitionRows(node,retained,collapsed);if(!p)return placed;
  const offset=p.height-4-rows.length*c.partitionPitch;for(let i=0;i<rows.length;i++){const id=rows[i].id;positions.set(id,{x:p.x+10,y:p.y+offset+i*c.partitionPitch,width:p.width-20,height:c.partitionHeight});placed.push(id);}return placed;
 }
+function orphanAnchors(id,incoming,outgoing,positions){
+ const consumers=outgoing.get(id)||[],anchors=new Set();
+ for(const child of consumers){
+  for(const peer of incoming.get(child))if(positions.has(peer))anchors.add(peer);
+  if(byId.get(child).kind!=='physical_volume')continue;
+  for(const vg of outgoing.get(child)||[]){
+   for(const peer of incoming.get(vg)){
+    if(peer===child||byId.get(peer).kind!=='physical_volume')continue;
+    for(const block of incoming.get(peer)||[]){
+     if(positions.has(block))anchors.add(byId.get(block).embedded_in||block);
+    }
+   }
+  }
+ }
+ return [...anchors].sort();
+}
 function relayout(){
  const query=document.getElementById('search').value.trim().toLowerCase();let retained=null;
  if(query){retained=new Set();for(const n of data.nodes)if((n.label+' '+n.kind).toLowerCase().includes(query)){const pending=[n.id];while(pending.length){const id=pending.pop();if(retained.has(id))continue;retained.add(id);pending.push(...(predecessors.get(id)||[]));}}}
@@ -4786,14 +4834,20 @@ function relayout(){
  positions.set(id,{x,y,width,height});const embedded=placeEmbedded(node,positions,retained,collapsed);return [...descendants,id,...embedded];}
  for(const root of children.get(null)||[])place(root,c.margin);
  if(!query&&!collapsed.size)for(const [id,p]of Object.entries(data.hardwarePositions))positions.set(id,{...p});
- const incoming=new Map();for(const e of data.edges)if(e.kind==='dependency'){if(!incoming.has(e.child))incoming.set(e.child,[]);incoming.get(e.child).push(e.parent);}
+ const incoming=new Map(),outgoing=new Map();
+ for(const e of data.edges)if(e.kind==='dependency'){
+  if(!incoming.has(e.child))incoming.set(e.child,[]);
+  if(!outgoing.has(e.parent))outgoing.set(e.parent,[]);
+  incoming.get(e.child).push(e.parent);
+  outgoing.get(e.parent).push(e.child);
+ }
  const pending=new Map(data.nodes.filter(n=>n.software&&!n.embedded_in&&(!retained||retained.has(n.id))).map(n=>[n.id,n]));
  const titles=[...enclosureBounds(positions,data.hardwareFrames).entries()].map(([id,b])=>({x:b.titleX,y:b.titleY-16,width:Math.max(100,data.hardwareFrames.find(f=>f.id===id).label.length*7.3),height:20}));
  while(pending.size){
   let ready=[...pending.keys()].filter(id=>(incoming.get(id)||[]).every(p=>!pending.has(byId.get(p).embedded_in||p))).sort();if(!ready.length)break;
   const layer=[];
   for(const id of ready){const parents=incoming.get(id)||[];let visible=parents.filter(p=>positions.has(p)&&(query||!collapsed.has(p)));if(parents.length&&!visible.length)continue;
-   if(!parents.length){const consumers=new Set(data.edges.filter(e=>e.kind==='dependency'&&e.parent===id).map(e=>e.child));visible=[...new Set(data.edges.filter(e=>consumers.has(e.child)&&positions.has(e.parent)).map(e=>e.parent))].sort();}
+   if(!parents.length)visible=orphanAnchors(id,incoming,outgoing,positions);
    let x=parents.length?Math.max(c.margin-c.dependencyGap,...visible.map(p=>positions.get(p).x+positions.get(p).width))+c.dependencyGap:Math.max(c.margin,...visible.map(p=>positions.get(p).x));
    if(parents.length&&byId.get(id).kind==='physical_volume'){
     const blocks=visible.map(p=>positions.get(byId.get(p).embedded_in||p));

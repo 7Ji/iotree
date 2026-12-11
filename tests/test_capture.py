@@ -247,7 +247,7 @@ class CaptureTests(unittest.TestCase):
             code, html, stderr = self.invoke(['--replay', str(saved)])
         self.assertEqual(code, 0, stderr)
         self.assertIn('<title>VirtIO block: disk0 ', html)
-        self.assertIn('<title>Block: vda ', html)
+        self.assertIn('<title>Block device: vda ', html)
 
     def test_block_signature_from_selected_udev_root_survives_replay(self):
         with tempfile.TemporaryDirectory() as directory:

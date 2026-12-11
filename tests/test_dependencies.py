@@ -230,6 +230,7 @@ collapsed.clear();relayout();checkRoutes();
         self.assertEqual(named_pairs(view), {('disk0', 'snapshot'), ('disk1', 'snapshot')})
 
     def test_lvm_titles_use_full_dm_names(self):
+        disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024', dev='8:0')
         for reported in (False, True):
             for dm_name, expected_vg, expected_lv in (
                     ('vgFast-lvSwap', 'vgFast', 'vgFast-lvSwap'),
@@ -242,10 +243,12 @@ collapsed.clear();relayout();checkRoutes();
                                   **{'dm/name': dm_name, 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
                     if dm_name is None:
                         del lv['attributes']['dm/name']
-                    data = capture([lv])
+                    link(lv, 'slave:disk0', disk)
+                    data = capture([disk, lv])
                     if reported:
                         data['facts']['lvm'] = lvm_fact([
-                            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name=expected_vg)])
+                            dict(pv_name='/dev/disk0', dev='8:0', pv_uuid='pv-id',
+                                 vg_uuid='a' * 32, vg_name=expected_vg)])
                     view = io.build_topology(data)
                     node = next(n for n in view['nodes'] if n['kind'] == 'logical_volume')
                     group = next(n for n in view['nodes'] if n['kind'] == 'volume_group')
@@ -259,11 +262,13 @@ collapsed.clear();relayout();checkRoutes();
                         self.assertIn(dm_name, io.render_html(view))
 
     def test_lvm_name_with_different_vg_prefix_retains_full_spelling(self):
+        disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024', dev='8:0')
         lv = observed('block', 'dm-0', 'devices/virtual/block/dm-0',
                       **{'dm/name': 'other-root', 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
-        data = capture([lv])
+        data = capture([disk, lv])
         data['facts']['lvm'] = lvm_fact([
-            dict(pv_uuid='pv-id', vg_uuid='a' * 32, vg_name='pool')])
+            dict(pv_name='/dev/disk0', dev='8:0', pv_uuid='pv-id',
+                 vg_uuid='a' * 32, vg_name='pool')])
         view = io.build_topology(data)
         node = next(n for n in view['nodes'] if n['kind'] == 'logical_volume')
         self.assertEqual(node['name'], 'other-root')
@@ -386,6 +391,31 @@ collapsed.clear();relayout();checkRoutes();
             if e['kind'] == 'dependency':
                 self.assertGreater(positions[e['child']]['x'], positions[e['parent']]['x'])
         self.assertEqual(len({n['id'] for n in view['nodes']}), len(view['nodes']))
+
+    def test_ram_disk_and_its_pv_align_with_other_vg_members(self):
+        disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024', dev='8:0')
+        part = observed('block', 'disk0p1', disk['path'] + '/disk0p1',
+                        partition='1', size='512', dev='8:1')
+        ram = observed('block', 'ram0', 'devices/virtual/block/ram0', size='512', dev='1:0')
+        lv = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='256',
+                      **{'dm/name': 'pool-root', 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
+        link(lv, 'slave:ram0', ram)
+        data = capture([disk, part, ram, lv])
+        isolated = io.build_topology(io.validate_capture(data))
+        self.assertFalse(any(n.get('software') for n in isolated['nodes']))
+        data['facts']['lvm'] = lvm_fact([
+            dict(pv_name='/dev/' + name, pv_uuid=name, vg_name='pool', vg_uuid='a' * 32, dev=dev)
+            for name, dev in [('disk0p1', '8:1'), ('ram0', '1:0')]])
+        view = io.build_topology(io.validate_capture(data))
+        positions = io.diagram_layout(view)
+        def x(kind, name):
+            node = next(n for n in view['nodes'] if n['kind'] == kind and n['name'] == name)
+            return positions[node['id']]['x']
+        self.assertGreater(x('block_device', 'disk0'), io.DIAGRAM_MARGIN)
+        self.assertEqual(x('ram_disk', 'ram0'), x('block_device', 'disk0'))
+        self.assertEqual(x('physical_volume', 'ram0'), x('physical_volume', 'disk0p1'))
+        self.assertIn(('pool', 'pool-root'), named_pairs(view))
+        self.assertIn('<title>RAM disk: ram0</title>', io.render_html(view))
 
     def test_lvm_capacities_use_actual_sector_size_and_preserve_unknowns(self):
         record = observed('block', 'nvme0n1', 'devices/controller/nvme0n1',

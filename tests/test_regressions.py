@@ -238,7 +238,7 @@ class RegressionTests(unittest.TestCase):
                   'ata_port': 'SATA port', 'scsi_host': 'SCSI host',
                   'scsi_target': 'SCSI target', 'scsi_device': 'SCSI device',
                   'nvme_namespace': 'NVMe namespace', 'nvme_reference': 'NVMe reference',
-                  'flash': 'Flash', 'block_device': 'Block', 'sas_phy': 'SAS PHY',
+                  'flash': 'Flash', 'block_device': 'Block device', 'sas_phy': 'SAS PHY',
                   'sas_port': 'SAS port', 'sas_expander': 'SAS expander',
                   'unavailable_devices': 'Unavailable', 'storage_controller': 'Storage controller'}
         for kind, title in titles.items():
@@ -692,7 +692,7 @@ class RegressionTests(unittest.TestCase):
         view = io.build_topology(capture(records))
         self.assertEqual(sum(n['kind'] == 'nvme_namespace' for n in view['nodes']), 2)
 
-    def test_nvme_distinct_namespace_ids_and_unresolved_heads_remain_separate(self):
+    def test_nvme_distinct_namespace_ids_remain_separate_and_isolated_head_is_hidden(self):
         endpoint = pci()
         controller = record('nvme', 'nvme0', endpoint['path'] + '/nvme/nvme0', subsysnqn='nqn.test')
         namespaces = [record('block', f'nvme0n{i}', controller['path'] + f'/nvme0n{i}', nsid=str(i), size='100')
@@ -700,10 +700,7 @@ class RegressionTests(unittest.TestCase):
         head = record('block', 'nvme9n1', 'devices/virtual/nvme-subsystem/nvme-subsys9/nvme9n1', nsid='1', size='100')
         view = io.build_topology(capture([endpoint, controller, *namespaces, head]))
         nodes = [n for n in view['nodes'] if n['kind'] == 'nvme_namespace']
-        self.assertEqual(len(nodes), 3)
-        unresolved = next(n for n in nodes if n['name'] == 'nvme9n1')
-        self.assertEqual(unresolved['parent'], 'system')
-        self.assertIn('unresolved', unresolved['notes'])
+        self.assertEqual({n['name'] for n in nodes}, {'nvme0n1', 'nvme0n2'})
         self.assertTrue(all(e['kind'] == 'logical' for e in view['edges'] if e['child'] in {n['id'] for n in nodes}))
 
     def test_conflicting_nvme_identifiers_do_not_merge(self):

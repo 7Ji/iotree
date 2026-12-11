@@ -287,6 +287,12 @@ and network master/lower links point from provider to consumer and render as
 dotted logical connections. A shared node appears once. Cycles are recorded in
 details and their contradictory edges are omitted so rendering terminates.
 
+Show a device only if it can reach observed hardware through graph
+connections. For visibility, follow edges in either direction across the
+whole graph. Evaluate the available observations at every privilege level.
+The synthetic System root and diagnostic cards remain visible and contribute
+no connections to this check. Keep the raw observations in captures.
+
 Virtual nodes have dotted outlines and no hardware parent. A software node
 belongs to the common PCI domain of all transitive providers only when every
 provider has that domain; joins across domains have no single membership.
@@ -549,10 +555,10 @@ subsystem when those identifiers are absent. Retain every path's observations
 and aliases on the canonical row.
 
 A namespace head may establish membership through `subsysnqn` or an
-`nvme-subsystem` link. Without a controller connection, retain it as an
-explicitly unresolved namespace. Native multipath heads remain in the hardware
-tree. PCIe and NVMe identifiers, serials, firmware, and path failures remain
-in details.
+`nvme-subsystem` link. Include a native multipath head when its graph
+connections link it to hardware. A head with unresolved controller ownership
+retains that status in its observations. PCIe and NVMe identifiers, serials,
+firmware, and path failures remain in details.
 The PCI header and description remain intact. Dedicated controller body rows
 show model, serial, and firmware. Keep the full `nvmeN` kernel name in
 observations and details.
@@ -594,8 +600,7 @@ Class aliases do not create duplicate devices.
 ### Block devices
 
 Include hardware-backed block devices not already represented by a transport
-row. Omit unrelated loop, ramdisk, zram, and network block emulations. Keep
-actual controller ownership. Enumerate block entries once and collect size,
+row. Keep actual controller ownership. Enumerate block entries once and collect size,
 read-only state, device number, and logical sector size. Resolve device and
 NVMe subsystem links only when exposed; do not probe hardware driver/IOMMU
 links on block records. Select type-specific metadata according to the exposed
@@ -619,6 +624,9 @@ and storage member types. Mount state does not affect this lookup.
 
 Label disks directly under a kernel `virtioN/block` directory
 `VirtIO block` and attach them to their nearest observed controller.
+Use `Block device` as the generic label for both hardware and software
+block devices. Label virtual block disks with the kernel RAM disk major
+number as `RAM disk` when they appear in a software dependency.
 SD/MMC areas use a card outline. Other storage boxes use simple rectangles.
 
 ### Partitions
@@ -665,9 +673,8 @@ interfaces appear beneath their nearest PCI or USB owner, or beneath a native
 network controller under System. USB gadget interfaces attach to their gadget.
 Controller-to-interface associations are
 logical. Non-Ethernet hardware types are excluded unless identified as WLAN.
-Keep all raw network records in captures. Display virtual members only when
-they participate in a dependency component connected to a hardware-backed
-interface, following master and VLAN lower links across the whole component.
+Keep all raw network records in captures. Use master and VLAN lower links
+to build the dependency graph.
 Read-only RTM_GETLINK supplies kind, VLAN ID, bond mode, bridge VLAN filtering,
 permanent MAC addresses, and veth metadata. Use the permanent address from
 `IFLA_PERM_ADDRESS` when present, with the bond slave's `IFLA_BOND_SLAVE_PERM_HWADDR`
@@ -1023,6 +1030,9 @@ Align PV cards supplied by block cards in the same column, including
 partition-backed PVs. Start the PV column one nominal card width and one
 dependency gap from the block column. Keep at least 32px between each PV
 and the right edge of its supplying block card.
+Place a software block source with no upstream provider alongside the visible
+block devices supplying other PVs in its VG. Use the underlying block card
+as the reference for a partition-backed peer.
 
 PV and VG cards show `Size:` and `Free:` from the report. For a PV, append
 `= sectors * sector_size` when its logical sector size is known and division is
