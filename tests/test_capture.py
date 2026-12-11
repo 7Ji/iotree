@@ -285,7 +285,7 @@ class CaptureTests(unittest.TestCase):
             (database / 'b8:1').write_text('E:ID_FS_TYPE=xfs\n')
             code, html, stderr = self.invoke(['--replay', str(saved)])
             self.assertEqual(code, 0, stderr)
-            partition_line = 'p1(8,1): 2.00MiB/4096@1.00MiB/2048:ext4'
+            partition_line = 'p1(8,1,ext4): 2.00MiB/4096@1.00MiB/2048'
             disk_line = '/dev/disk0(8,0): 4.00MiB=8192*512'
             self.assertIn(f'>{partition_line}</title>{partition_line}</text>', html)
             self.assertIn(f'>{disk_line}</title>{disk_line}</text>', html)

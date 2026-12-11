@@ -522,7 +522,7 @@ collapsed.clear();relayout();checkRoutes();
         row = next(n for n in view['nodes'] if n['kind'] == 'partition')
         parent = next(n for n in view['nodes'] if n['id'] == row['embedded_in'])
         self.assertEqual(io.partition_line(row), '2: 8.00MiB/2048@1.00MiB/256')
-        self.assertEqual(io.block_capacity_line(disk), '/dev/sda: 16.00MiB=4096*4096:bcache')
+        self.assertEqual(io.block_capacity_line(disk), '/dev/sda(bcache): 16.00MiB=4096*4096')
         positions = io.diagram_layout(view)
         a, b = positions[parent['id']], positions[row['id']]
         self.assertEqual(b['height'], 22)

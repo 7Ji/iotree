@@ -607,14 +607,14 @@ links on block records. Select type-specific metadata according to the exposed
 entries, omitting inapplicable fields without failed probes. Block size is a
 required fact; identity fields are optional. A standalone block alias uses the
 same capacity line as a transport-owned block device.
-`/dev/NAME(MAJOR,MINOR): readable-size=logical-sector-count*logical-sector-size`.
-Use the observed device number. Omit the parenthesized pair when the device
-number is unavailable or invalid.
+`/dev/NAME(MAJOR,MINOR,TYPE): readable-size=logical-sector-count*logical-sector-size`.
+Use the observed device number and signature type. Omit unavailable fields
+and their separators. Use `(TYPE)` when only the type is known and omit the
+parentheses when neither is known.
 Use the observed logical sector size and show availability explicitly.
 Use a single space after the name's colon, join magnitudes to their units,
-and join words in an availability status with hyphens. Append `:TYPE` when
-the signature type is known. Apply this format to software block devices as
-well.
+and join words in an availability status with hyphens. Apply this format to
+software block devices as well.
 
 For live block records, read the udev `ID_FS_TYPE` property from
 `data/bMAJOR:MINOR` under the selected udev directory. If the property is
@@ -644,10 +644,9 @@ by a software dependency or not. This includes NVMe namespaces and MMC user
 areas; MMC boot areas without a `partition` attribute are hardware areas.
 Show each partition beneath its owner, inside the same controller or card
 enclosure. A partition row is a compact clickable dotted row with
-`SUFFIX(MAJOR,MINOR): readable-size/logical-sector-count@readable-offset/start-sector`.
+`SUFFIX(MAJOR,MINOR,TYPE): readable-size/logical-sector-count@readable-offset/start-sector`.
 `SUFFIX` is the actual suffix after the parent block name, such as `p1` or `2`.
-Use the block capacity line's spacing and append `:TYPE` when the
-partition's signature type is known.
+Use the block capacity line's spacing and parentheses rules.
 Unavailable size, sector, or start facts remain explicit. Containment adds no
 external tree edge or graph column. Partitions precede software groups and do
 not merge their colors. Each row retains its identity, details, diagnostics,

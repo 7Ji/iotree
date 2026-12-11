@@ -3914,33 +3914,31 @@ def block_quantity(record, key, *, compact=False):
     return format_capacity(fact(size), unit_separator='' if compact else ' '), count
 
 
-def block_device_number(record):
+def block_device_suffix(record):
     dev = value(attribute(record, 'dev'), '')
-    return '(' + dev.replace(':', ',') + ')' if re.fullmatch(r'[0-9]+:[0-9]+', dev) else ''
+    fields = dev.split(':') if re.fullmatch(r'[0-9]+:[0-9]+', dev) else []
+    for key in ('udev/ID_FS_TYPE', 'blkid/TYPE'):
+        signature = value(attribute(record, key), '')
+        if signature.lower() != 'unknown' and re.fullmatch(r'[A-Za-z0-9_+.-]+', signature):
+            fields.append(signature)
+            break
+    return '(' + ','.join(fields) + ')' if fields else ''
 
 
 def block_capacity_line(record):
     size, count = block_quantity(record, 'size', compact=True)
     sector = logical_sector_size(record)
     sector_text = str(sector) if sector else 'Unknown'
-    name = record['name'] + block_device_number(record)
-    return f'/dev/{name}: {size}={count}*{sector_text}' + block_fs_suffix(record)
-
-
-def block_fs_suffix(record):
-    for key in ('udev/ID_FS_TYPE', 'blkid/TYPE'):
-        signature = value(attribute(record, key), '')
-        if signature.lower() != 'unknown' and re.fullmatch(r'[A-Za-z0-9_+.-]+', signature):
-            return ':' + signature
-    return ''
+    name = record['name'] + block_device_suffix(record)
+    return f'/dev/{name}: {size}={count}*{sector_text}'
 
 
 def partition_line(node):
     record = node['observations']
     size, count = block_quantity(record, 'size', compact=True)
     offset, start = block_quantity(record, 'start', compact=True)
-    suffix = node.get('partition_suffix', node['name']) + block_device_number(record)
-    return f'{suffix}: {size}/{count}@{offset}/{start}' + block_fs_suffix(record)
+    suffix = node.get('partition_suffix', node['name']) + block_device_suffix(record)
+    return f'{suffix}: {size}/{count}@{offset}/{start}'
 
 
 def lvm_capacity_rows(node):
