@@ -3490,8 +3490,6 @@ def add_dependencies(capture, nodes, edges, records, pvs):
                 same_vg_slave |= slave_vg == vg
             else:
                 external_slave = True
-                if vg not in reported_groups:
-                    connect(block(slave), groups[vg])
         if path in missing or not same_vg_slave or external_slave:
             connect(groups[vg], ident)
 

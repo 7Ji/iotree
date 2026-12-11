@@ -120,19 +120,25 @@ document.getElementById('search').value='';collapsed.clear();relayout();check();
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_lvm_uuid_groups_share_branch_trunks_and_colors_without_report(self):
-        disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024')
-        volumes = []
-        for vg, name in [('a', 'pool--fast'), ('b', 'other')]:
+    def test_lvm_groups_share_branch_trunks_and_keep_distinct_colors(self):
+        disks, volumes, pvs = [], [], []
+        for index, (vg, name) in enumerate([('a', 'pool--fast'), ('b', 'other')]):
+            disk_name = f'disk{index}'
+            dev = f'8:{index * 16}'
+            disk = observed('block', disk_name, 'devices/controller/block/' + disk_name,
+                            size='1024', dev=dev)
+            disks.append(disk)
+            pvs.append(dict(pv_name='/dev/' + disk_name, pv_uuid='pv-' + vg,
+                            vg_uuid=vg * 32, vg_name=name.replace('--', '-'), dev=dev))
             for index in (10, 2, 1):
                 lv = observed('block', 'dm-' + str(len(volumes)),
                               'devices/virtual/block/dm-' + str(len(volumes)), size='128',
                               **{'dm/name': name + '-volume' + str(index),
                                  'dm/uuid': 'LVM-' + vg * 32 + format(index, '032x')})
-                link(lv, 'slave:disk0', disk)
+                link(lv, 'slave:' + disk_name, disk)
                 volumes.append(lv)
-        data = capture([disk] + volumes)
-        data['facts']['lvm'] = io.unavailable('permission_denied', ['lvm/pvs'])
+        data = capture(disks + volumes)
+        data['facts']['lvm'] = lvm_fact(pvs)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'capture.json'
             path.write_text(json.dumps(data), encoding='utf-8')
@@ -171,7 +177,11 @@ document.getElementById('search').value='';collapsed.clear();relayout();check();
 const normalize=path=>path.replace(/-?\d+(?:\.\d+)?/g,x=>String(Number(x)));
 function checkRoutes(){for(const [index,path] of Object.entries(expected))assert.equal(normalize(edgeElements[Number(index)].querySelector('.link-stroke').attributes.d),normalize(path));}
 checkRoutes();const group=data.nodes.find(n=>n.kind==='volume_group');collapsed.add(group.id);relayout();
-for(const e of data.edges.filter(e=>e.parent===group.id))assert.equal(nodeElements.get(e.child).style.display,'none');
+for(const [index,e] of data.edges.entries()){
+ if(e.parent!==group.id)continue;
+ assert.equal(edgeElements[index].style.display,'none');
+ assert.equal(nodeElements.get(e.child).style.display,'none');
+}
 collapsed.clear();relayout();checkRoutes();
 """
             result = subprocess.run(['node', str(Path(__file__).with_name('ui_harness.js'))],
@@ -194,7 +204,7 @@ collapsed.clear();relayout();checkRoutes();
         self.assertIn(('br0', 'br0.66'), named_pairs(view))
         self.assertEqual(len(data['facts']['records']), 10)
 
-    def test_sysfs_lvm_identity_without_optional_report(self):
+    def test_lvm_slave_link_alone_does_not_draw_lvm_stack(self):
         disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024')
         lv = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='512',
                       **{'dm/name': 'pool-root', 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
@@ -204,10 +214,8 @@ collapsed.clear();relayout();checkRoutes();
                 data = capture([disk, lv])
                 data['facts']['lvm'] = io.unavailable(status, ['lvm/pvs'])
                 view = io.build_topology(data)
-                node = next(n for n in view['nodes'] if n['name'] == 'pool-root')
-                self.assertEqual(node['kind'], 'logical_volume')
-                self.assertEqual(named_pairs(view), {('disk0', 'pool'), ('pool', 'pool-root')})
-                self.assertFalse(any(n['kind'] == 'physical_volume' for n in view['nodes']))
+                self.assertFalse(any(n.get('software') for n in view['nodes']))
+                self.assertEqual(named_pairs(view), set())
 
     def test_device_mapper_with_empty_uuid_on_replay(self):
         origin = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024')
@@ -231,24 +239,30 @@ collapsed.clear();relayout();checkRoutes();
 
     def test_lvm_titles_use_full_dm_names(self):
         disk = observed('block', 'disk0', 'devices/controller/block/disk0', size='1024', dev='8:0')
-        for reported in (False, True):
+        for report_name in (False, True):
             for dm_name, expected_vg, expected_lv in (
                     ('vgFast-lvSwap', 'vgFast', 'vgFast-lvSwap'),
                     ('pool--fast-swap--data', 'pool-fast', 'pool--fast-swap--data'),
                     (None, 'Unknown VG', 'dm-0'),
                     ('custom', 'Unknown VG', 'custom'),
                     ('pool-root-real', 'Unknown VG', 'pool-root-real')):
-                with self.subTest(reported=reported, dm_name=dm_name):
+                with self.subTest(report_name=report_name, dm_name=dm_name):
                     lv = observed('block', 'dm-0', 'devices/virtual/block/dm-0', size='512',
                                   **{'dm/name': dm_name, 'dm/uuid': 'LVM-' + 'a' * 32 + 'b' * 32})
                     if dm_name is None:
                         del lv['attributes']['dm/name']
                     link(lv, 'slave:disk0', disk)
                     data = capture([disk, lv])
-                    if reported:
-                        data['facts']['lvm'] = lvm_fact([
-                            dict(pv_name='/dev/disk0', dev='8:0', pv_uuid='pv-id',
-                                 vg_uuid='a' * 32, vg_name=expected_vg)])
+                    data['facts']['lvm'] = lvm_fact([
+                        dict(pv_name='/dev/disk0', dev='8:0', pv_uuid='pv-id',
+                             vg_uuid='a' * 32, vg_name=expected_vg)])
+                    if not report_name:
+                        data['facts']['lvm'] = io.unavailable()
+                        consumer = observed('block', 'dm-1', 'devices/virtual/block/dm-1',
+                                            size='512', **{'dm/name': 'consumer', 'dm/uuid': ''})
+                        link(consumer, 'slave:dm-0', lv)
+                        link(consumer, 'slave:disk0', disk)
+                        data['facts']['records'].append(consumer)
                     view = io.build_topology(data)
                     node = next(n for n in view['nodes'] if n['kind'] == 'logical_volume')
                     group = next(n for n in view['nodes'] if n['kind'] == 'volume_group')
@@ -276,7 +290,7 @@ collapsed.clear();relayout();checkRoutes();
 
     def test_lvm_layers_preserve_raid_and_thin_dependencies_on_replay(self):
         controller = pci()
-        disk = observed('block', 'disk0', controller['path'] + '/block/disk0', size='1024')
+        disk = observed('block', 'disk0', controller['path'] + '/block/disk0', size='1024', dev='8:0')
         mappings = {}
         for index, (name, uuid) in enumerate((
                 ('array_rimage_0', '1' * 32), ('array_rmeta_0', '2' * 32),
@@ -308,7 +322,11 @@ collapsed.clear();relayout();checkRoutes();
                 path = Path(directory) / 'capture.json'
                 records = [controller, disk] + [record for name, record in mappings.items()
                                                 if exposed or name != 'thin--pool']
-                path.write_text(json.dumps(capture(records)), encoding='utf-8')
+                data = capture(records)
+                data['facts']['lvm'] = lvm_fact([
+                    dict(pv_name='/dev/disk0', dev='8:0', pv_uuid='pv-id',
+                         vg_uuid='a' * 32, vg_name='vg-test')])
+                path.write_text(json.dumps(data), encoding='utf-8')
                 result = subprocess.run([sys.executable, '-B', str(Path(io.__file__).resolve()),
                                          '--replay', str(path)], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -324,7 +342,8 @@ collapsed.clear();relayout();checkRoutes();
                 self.assertEqual(kinds['array_rimage_0'], 'mapped_block')
                 self.assertEqual(kinds['array_rimage_1-missing_0_0'], 'mapped_block')
                 self.assertIn('text-decoration="line-through">vg--test-array_rimage_1-missing_0_0</text>', result.stdout)
-                expected = {('disk0', 'vg-test'), ('vg-test', 'array_rimage_0'), ('vg-test', 'array_rmeta_0'),
+                expected = {('disk0', 'disk0'), ('disk0', 'vg-test'),
+                            ('vg-test', 'array_rimage_0'), ('vg-test', 'array_rmeta_0'),
                             ('vg-test', 'array_rimage_1-missing_0_0'),
                             ('array_rimage_1-missing_0_0', 'array_rimage_1'),
                             ('array_rimage_0', 'array'), ('array_rimage_1', 'array'), ('array_rmeta_0', 'array'),

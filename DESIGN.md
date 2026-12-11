@@ -1013,14 +1013,14 @@ mappings with reserved internal names remain device-mapper cards.
 Mark the LV card `LVM Thin Pool` when a captured `-tpool` DM UUID layer
 shares its VG and LV identity.
 
-Draw captured slave links from the supplying mapping to the consuming mapping.
+Draw captured slave links between LVM mappings in provider-to-consumer order.
 When a `-tpool` mapping supplies a consumer outside its own LV identity, draw
 that link from the thin pool LV card. Preserve the captured slave path in the
 consumer's observations and keep links between mappings of the pool itself.
-Connect the VG to mappings without a same-VG slave and to
-mappings with an observed non-LVM slave. When no report describes the VG, feed
-its observed non-LVM slaves into the VG without inventing PV identity, capacity,
-or allocation data.
+Connect the VG to mappings without a same-VG slave and to mappings with an
+observed non-LVM slave. Keep non-LVM slave links of LVM mappings in the
+consumer's observations for inspection. Draw the block-device-to-PV-to-VG
+chain using PV identity and VG membership from the LVM report.
 An LVM DM UUID layer of the form `-missing_<number>_<number>` represents a
 missing-extent placeholder. Draw its dependency from the owning VG and keep
 the observed downstream slave links. Render the placeholder's card name with
