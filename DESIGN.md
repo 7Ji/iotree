@@ -607,7 +607,9 @@ links on block records. Select type-specific metadata according to the exposed
 entries, omitting inapplicable fields without failed probes. Block size is a
 required fact; identity fields are optional. A standalone block alias uses the
 same capacity line as a transport-owned block device.
-`/dev/NAME: readable-size=logical-sector-count*logical-sector-size`.
+`/dev/NAME(MAJOR,MINOR): readable-size=logical-sector-count*logical-sector-size`.
+Use the observed device number. Omit the parenthesized pair when the device
+number is unavailable or invalid.
 Use the observed logical sector size and show availability explicitly.
 Use a single space after the name's colon, join magnitudes to their units,
 and join words in an availability status with hyphens. Append `:TYPE` when
@@ -642,7 +644,7 @@ by a software dependency or not. This includes NVMe namespaces and MMC user
 areas; MMC boot areas without a `partition` attribute are hardware areas.
 Show each partition beneath its owner, inside the same controller or card
 enclosure. A partition row is a compact clickable dotted row with
-`SUFFIX: readable-size/logical-sector-count@readable-offset/start-sector`.
+`SUFFIX(MAJOR,MINOR): readable-size/logical-sector-count@readable-offset/start-sector`.
 `SUFFIX` is the actual suffix after the parent block name, such as `p1` or `2`.
 Use the block capacity line's spacing and append `:TYPE` when the
 partition's signature type is known.
