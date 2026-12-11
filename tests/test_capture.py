@@ -255,11 +255,14 @@ class CaptureTests(unittest.TestCase):
             disk = root / 'sys/devices/controller/block/disk0'
             partition = disk / 'disk0p1'
             partition.mkdir(parents=True)
+            flash = root / 'sys/devices/controller/mtd/mtd0/mtdblock0'
+            flash.mkdir(parents=True)
             index = root / 'sys/class/block'
             index.mkdir(parents=True)
             for node, attributes in (
                     (disk, {'size': '8192', 'ro': '0', 'dev': '8:0', 'queue/logical_block_size': '512'}),
-                    (partition, {'size': '4096', 'ro': '0', 'dev': '8:1', 'partition': '1', 'start': '2048'})):
+                    (partition, {'size': '4096', 'ro': '0', 'dev': '8:1', 'partition': '1', 'start': '2048'}),
+                    (flash, {'size': '32768', 'ro': '0', 'dev': '31:0'})):
                 (index / node.name).symlink_to(node)
                 for name, content in attributes.items():
                     field = node / name
@@ -278,6 +281,9 @@ class CaptureTests(unittest.TestCase):
                     '--udev', str(database.parent)])
             self.assertEqual(code, 0, stderr)
             records = {r['name']: r for r in json.loads(stdout)['facts']['records']}
+            self.assertIn('blkid/TYPE', records['disk0']['attributes'])
+            self.assertEqual(records['mtdblock0']['attributes']['udev/ID_FS_TYPE']['status'], 'not_exposed')
+            self.assertNotIn('blkid/TYPE', records['mtdblock0']['attributes'])
             self.assertEqual(records['disk0p1']['attributes']['udev/ID_FS_TYPE']['value'], 'ext4')
             self.assertNotIn('ignored', stdout)
             saved = root / 'capture.json'

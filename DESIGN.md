@@ -619,8 +619,9 @@ software block devices as well.
 For live block records, read the udev `ID_FS_TYPE` property from
 `data/bMAJOR:MINOR` under the selected udev directory. If the property is
 unavailable, optionally use a bounded, read-only `blkid -p` query for the
-`TYPE` tag on a verified block node inside the selected devtmpfs. Capture
-the property or probe output and its source or availability. Replay uses
+`TYPE` tag on a verified block node inside the selected devtmpfs. For MTD
+block aliases, use only the udev property and skip direct signature reads.
+Capture the property or probe output and its source or availability. Replay uses
 captured evidence. The type describes an on-device signature, including swap
 and storage member types. Mount state does not affect this lookup.
 

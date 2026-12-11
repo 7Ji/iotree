@@ -1750,7 +1750,9 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                 if live_devices and re.fullmatch(r'[0-9]+:[0-9]+', dev):
                     attrs = record['attributes']
                     attrs['udev/ID_FS_TYPE'] = udev_fs_type(udev_root, dev)
-                    if attrs['udev/ID_FS_TYPE']['status'] != 'known' and value(attrs['size']) != '0':
+                    mtd_backed = dev.startswith('31:') or re.search(r'/mtd/mtd[0-9]+/', path)
+                    if (not mtd_backed and attrs['udev/ID_FS_TYPE']['status'] != 'known'
+                            and value(attrs['size']) != '0'):
                         attrs['blkid/TYPE'] = blkid_fs_type(blkid, device_queries, name.replace('!', '/'), attrs['dev'])
                     if 'dm' in block_entries:
                         attrs['dm/table'] = dm_table(device_root, dev)
