@@ -362,8 +362,24 @@ class RegressionTests(unittest.TestCase):
     def test_spi_flash_uses_master_owner_as_controller_and_preserves_peripheral_driver(self):
         host = 'devices/platform/10000000.spi'
         peripherals = [host + '/spi_master/spi2/spi2.' + str(i) for i in (0, 1)]
-        records = [record('mtd', 'mtd' + str(i), path + '/mtd/mtd' + str(i), name='Flash')
+        records = [record('mtd', 'mtd' + str(i), path + '/mtd/mtd' + str(i), name='Flash',
+                          type=('nor', 'nand')[i], size='67108864', erasesize='65536', writesize='1')
                    for i, path in enumerate(peripherals)]
+        flash_path = records[0]['path']
+        partition_path = flash_path + '/mtd2'
+        ubi_path = partition_path + '/ubi0'
+        records.extend([
+            record('mtd', 'mtd2', partition_path, name='Storage', type='nor', size='16777216',
+                   erasesize='65536', offset='16777216'),
+            record('block', 'mtdblock2', partition_path + '/mtdblock2', size='32768'),
+            record('ubi_device', 'ubi0', ubi_path, eraseblock_size='65408', total_eraseblocks='256',
+                   avail_eraseblocks='40', bad_peb_count='2', reserved_for_bad='8', ro_mode='1'),
+            record('ubi_volume', 'ubi0_0', ubi_path + '/ubi0_0', name='kernel', type='static',
+                   reserved_ebs='2', usable_eb_size='65408', data_bytes='4096'),
+            record('ubi_volume', 'ubi0_4', ubi_path + '/ubi0_4', name='rootfs', type='dynamic',
+                   reserved_ebs='2', usable_eb_size='65408', data_bytes='130816'),
+            record('block', 'ubiblock0_4', ubi_path + '/ubi0_4/ubiblock0_4', size='8'),
+        ])
         data = capture(records)
         data['facts']['ancestors'] = {
             host: {'driver': io.fact('bus/platform/drivers/native-serial'), 'subsystem': io.fact('bus/platform')},
@@ -377,8 +393,44 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(controllers[0]['sysfs_path'], host)
         self.assertEqual(io.device_type(controllers[0])[0], 'SPI controller')
         flashes = [n for n in view['nodes'] if n['kind'] == 'flash']
-        self.assertTrue(all(n['parent'] == controllers[0]['id'] for n in flashes))
+        self.assertTrue(all(n['parent'] == controllers[0]['id'] for n in flashes if n['name'] != 'mtd2'))
         self.assertEqual({io.value(n['driver']) for n in flashes}, {'spi-nor', 'spi-nand'})
+        flash = next(n for n in flashes if n['name'] == 'mtd0')
+        partition = next(n for n in flashes if n['name'] == 'mtd2')
+        block = next(n for n in view['nodes'] if n['kind'] == 'mtd_block')
+        ubi = next(n for n in view['nodes'] if n['name'] == 'ubi0')
+        volumes = [n for n in view['nodes'] if n['kind'] == 'ubi_volume']
+        self.assertEqual(flash['block_devices'], [])
+        self.assertEqual(partition['parent'], flash['id'])
+        edges = {edge['child']: edge for edge in view['edges']}
+        self.assertEqual(edges[flash['id']]['kind'], 'physical')
+        self.assertEqual(edges[flash['id']]['current_rate']['status'], 'not_applicable')
+        self.assertEqual(edges[partition['id']]['kind'], 'logical')
+        self.assertEqual(edges[ubi['id']]['kind'], 'logical')
+        self.assertEqual(io.identification_rows(partition),
+                         ['Size: 16.00 MiB (0x1000000)', 'Offset: 16.00 MiB (0x1000000)'])
+        self.assertEqual(io.identification_rows(flash),
+                         ['Size: 64.00 MiB (0x4000000)', 'Eraseblock: 64.00 KiB (0x10000)',
+                          'Minimum I/O: 1.00 B (0x1)'])
+        self.assertEqual({io.device_type(n)[0] for n in flashes}, {'NOR Flash', 'NAND Flash', 'MTD partition'})
+        self.assertNotIn('Type: nor', io.identification_rows(flash))
+        self.assertEqual({block['parent'], ubi['parent']}, {partition['id']})
+        self.assertTrue(all(n['parent'] == ubi['id'] for n in volumes))
+        self.assertTrue(all(not n['block_devices'] for n in volumes))
+        ubi_block = next(n for n in view['nodes'] if n['kind'] == 'ubi_block')
+        self.assertEqual(ubi_block['parent'], next(n['id'] for n in volumes if n['name'] == 'ubi0_4'))
+        self.assertEqual(ubi_block['block_devices'], ['ubiblock0_4'])
+        self.assertEqual(edges[ubi_block['id']]['kind'], 'logical')
+        document = io.render_html(view)
+        self.assertIn('<title>UBI static volume: ubi0_0 · kernel</title>', document)
+        self.assertIn('<title>UBI dynamic volume: ubi0_4 · rootfs</title>', document)
+        self.assertIn('<title>UBI block: ubiblock0_4 ', document)
+        self.assertEqual(io.identification_rows(ubi),
+                         ['Eraseblock: 63.88 KiB (0xff80)', 'E.Blocks good: 256',
+                          'E.Blocks available: 40', 'E.Blocks bad: 2', 'E.Blocks reserve: 8', 'Read only: yes'])
+        self.assertEqual({n['name']: io.identification_rows(n) for n in volumes},
+                         {'ubi0_0': ['Size: 127.75 KiB (0x1ff00)', 'Used: 4.00 KiB (0x1000)'],
+                          'ubi0_4': ['Size: 127.75 KiB (0x1ff00)']})
 
     def test_negative_network_speed_is_unknown_with_live_or_unknown_carrier(self):
         for carrier in ('1', None):

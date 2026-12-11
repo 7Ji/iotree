@@ -591,11 +591,41 @@ not a hardware maximum.
 
 ### MTD and flash
 
-Associate exposed MTD and block aliases with one flash row under the actual
-controller. For MTD below `spi_master`, use the master's hardware owner as
+For MTD subsystem size and offset fields, use readable units followed by the
+exact hexadecimal byte value in parentheses.
+
+Draw each MTD endpoint under its hardware owner. Draw an MTD partition under
+its observed MTD parent and label its card `MTD partition`. The partition's
+sysfs `offset` records its byte offset relative to its immediate parent and
+also identifies partitions whose parent MTD has no card. Show the partition's
+size and offset.
+Use the observed medium for the flash device's type label, such as
+`NOR Flash` or `NAND Flash`. Show `Size`, `Eraseblock`, and `Minimum I/O`. Use the MTD
+`writesize` for `Minimum I/O`. Draw each observed block
+translation directly beneath its MTD endpoint as a separate `MTD block`
+card with a logical link. An MTD endpoint can appear without a block
+translation.
+For MTD below `spi_master`, use the master's hardware owner as
 `SPI controller` and retain the peripheral driver on the flash endpoint.
+Draw the controller-to-flash connection as a solid physical link without a
+rate label. Edges between MTD endpoints and partitions remain logical.
 `spi-nor` and `spi-nand` identify peripherals, not a specialized controller.
 Class aliases do not create duplicate devices.
+
+Collect UBI devices and volumes from `class/ubi`. Link a `UBI device`
+directly to its MTD endpoint, alongside any MTD block translation. UBI uses the
+entire endpoint. The MTD card shows its size and any partition offset. Label
+the logical eraseblock size `Eraseblock`. List `E.Blocks good`, `E.Blocks available`,
+`E.Blocks bad`, and `E.Blocks reserve` in that order.
+Show `ro_mode` as `Read only` with a value of `yes` or `no` when available.
+Retain zero counts. Draw each observed volume under its UBI device and use
+`UBI static volume` or `UBI dynamic volume` when its type is known.
+Show the volume's kernel identifier, name, and size calculated from its
+reserved eraseblock count and usable eraseblock size. For static volumes,
+label the recorded data size `Used`. Show reported corruption and unfinished
+updates when flagged. Draw an exposed block device
+of a UBI volume as a separate `UBI block` card with a logical link
+from the volume. Use resolved sysfs ancestry to establish each relationship.
 
 ### Block devices
 
@@ -868,7 +898,7 @@ Collect `cardN-CONNECTOR` entries from `class/drm` with status, enabled, dpms,
 modes, connector_id, and binary EDID. Ignore card/render nodes and index
 controls. Keep connected and disconnected connectors as `Display output`
 boxes beneath their hardware owner. Omit the `cardN-` prefix from the connector
-name and strike it through when the connector reports `disabled`. Label the power state
+name. Label the power state
 `Display Power Management Signaling`.
 Keep the connection status, raw enabled state, and advertised modes in the
 details. An output reporting `disabled` is inactive unless it reports

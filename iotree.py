@@ -74,7 +74,10 @@ INDEXES = {
     "mmc_host": ("class/mmc_host", ""),
     "mmc_card": ("bus/mmc/devices", "name type"),
     "mmc_rpmb": ("bus/mmc_rpmb/devices", "dev"),
-    "mtd": ("class/mtd", "name type size"),
+    "mtd": ("class/mtd", "name type size erasesize writesize offset"),
+    "ubi_device": ("class/ubi", "dev mtd_num eraseblock_size total_eraseblocks avail_eraseblocks "
+                               "bad_peb_count reserved_for_bad ro_mode"),
+    "ubi_volume": ("class/ubi", "dev name type reserved_ebs usable_eb_size data_bytes corrupted upd_marker"),
     "block": ("class/block", "size ro"),
     "sas_phy": ("class/sas_phy", "negotiated_linkrate maximum_linkrate_hw maximum_linkrate"),
     "sas_port": ("class/sas_port", "num_phys"),
@@ -1672,7 +1675,8 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
         device_queries = DeviceQueries(fs.errors, device_root) if live_devices else None
         patterns = {'display_output': r'card\d+-.+', 'video_io': r'video\d+',
                     'audio_card': r'card\d+', 'audio_pcm': r'pcmC\d+D\d+[pc]',
-                    'bluetooth_controller': r'hci\d+'}
+                    'bluetooth_controller': r'hci\d+',
+                    'ubi_device': r'ubi[0-9]+', 'ubi_volume': r'ubi[0-9]+_[0-9]+'}
         if kind in patterns and not re.fullmatch(patterns[kind], name):
             return None, fs.errors
         if kind == "input_event" and not re.fullmatch(r"event\d+", name):
@@ -1800,9 +1804,11 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
         return record, fs.errors
 
     root_path = fs.root
+    indexes = {index: fs.entries(index) for index in dict.fromkeys(
+        index for index, _ in INDEXES.values() if index)}
     jobs = [(kind, index, attributes, name)
             for kind, (index, attributes) in INDEXES.items() if index
-            for name in fs.entries(index)]
+            for name in indexes[index]]
     with ThreadPoolExecutor(max_workers=8) as workers:
         for record, errors in workers.map(collect_record, jobs):
             fs.errors.extend(errors)
@@ -2995,23 +3001,37 @@ def build_topology(capture):
         label = " ".join(filter(None, [record["name"], value(attribute(record, "type")), value(attribute(record, "name"))]))
         add("mmc_card", record["name"], record["path"], parent, label,
             current_rate=copy.deepcopy(nodes[parent]["current_rate"]), max_rate=unavailable(), observations=record)
-    for record in by_kind["mtd"]:
+    for record in sorted(by_kind["mtd"], key=lambda r: r['path']):
         path = record['path']
+        parent = paths.get(path.rsplit('/', 1)[0])
+        has_mtd_parent = parent is not None and nodes[parent]['kind'] == 'flash'
+        mtd_partition = has_mtd_parent or value(attribute(record, 'offset'), '').isdecimal()
         peripheral = {}
         if '/spi_master/' in path:
-            parent = controller(path.split('/spi_master/', 1)[0])
-            if nodes[parent]['kind'] == 'storage_controller':
-                nodes[parent]['controller_type'] = 'SPI'
+            if not has_mtd_parent:
+                parent = controller(path.split('/spi_master/', 1)[0])
+                if nodes[parent]['kind'] == 'storage_controller':
+                    nodes[parent]['controller_type'] = 'SPI'
             candidates = [(len(p), info) for p, info in capture['facts'].get('ancestors', {}).items()
                           if path.startswith(p + '/') and value(info.get('subsystem', {})) == 'bus/spi']
             if candidates:
                 peripheral = max(candidates, key=lambda candidate: candidate[0])[1]
-        else:
+        elif not has_mtd_parent:
             parent = controller(path)
         add("flash", record["name"], path, parent,
             label=record["name"] + " " + value(attribute(record, "name"), ""),
-            character_devices=[record["name"]], current_rate=unavailable(), max_rate=unavailable(),
-            driver=driver({'links': peripheral}), observations=record)
+            character_devices=[record["name"]],
+            driver=driver({'links': peripheral}), observations=record, mtd_partition=mtd_partition)
+
+    for kind, parent_kind in (('ubi_device', 'flash'), ('ubi_volume', 'ubi_device')):
+        for record in by_kind[kind]:
+            name, path = record['name'], record['path']
+            parent = paths.get(path.rsplit('/', 1)[0])
+            if parent is None or nodes[parent]['kind'] != parent_kind:
+                continue
+            volume_name = value(attribute(record, 'name'), '')
+            add(kind, name, path, parent, label=f'{name} · {volume_name}' if volume_name else name,
+                character_devices=[name], observations=record)
 
     for record in by_kind["block"]:
         attrs, name, path = record["attributes"], record["name"], record["path"]
@@ -3020,8 +3040,14 @@ def build_topology(capture):
         if attribute(record, "partition")["status"] == "permission_denied":
             continue  # Cannot safely distinguish a software partition; report the denied source.
         parent = nearest(path)
-        if nodes[parent]["kind"] in ("scsi_device", "flash"):
-            node = nodes[parent]
+        owner = nodes[parent]
+        direct_child = path.rsplit("/", 1)[0] == owner["sysfs_path"]
+        if owner["kind"] == "scsi_device":
+            node = owner
+        elif owner["kind"] == "flash" and direct_child:
+            node = add('mtd_block', name, path, parent, observations=record)
+        elif owner["kind"] == "ubi_volume" and direct_child:
+            node = add('ubi_block', name, path, parent, observations=record)
         elif re.match(r"mmcblk\d+", name):
             parent = nearest(path, {"mmc_card"})
             area = "boot" if "boot" in name else "rpmb" if "rpmb" in name else "general_purpose" if "gp" in name else "user"
@@ -3201,6 +3227,9 @@ def build_topology(capture):
                 edge["kind"] = "unresolved"
         elif node['kind'] == 'usb' and not node['root_hub']:
             edge["kind"] = "physical"
+        elif (node['kind'] == 'flash' and not node.get('mtd_partition')
+              and '/spi_master/' in node['sysfs_path']):
+            edge['kind'] = 'physical'
         elif node["id"] in sata_ports or (parent["kind"], node["kind"]) == ("mmc_host", "mmc_card"):
             edge["kind"] = "physical"
         elif parent['kind'] == 'scsi_target' and node.get('transport') == 'SCSI':
@@ -3770,6 +3799,9 @@ def identification_rows(node):
 
     rows = []
     record = node.get('observations', {})
+    kind = node['kind']
+    if kind in ('flash', 'ubi_device', 'ubi_volume'):
+        rows.extend(flash_rows(node))
     if 'dual_role' in node:
         rows.append('Dual role: ' + text(node['dual_role']))
     if node.get('software') or node['kind'] == 'partition':
@@ -3879,6 +3911,48 @@ def identification_rows(node):
         rows.append('Model: ' + field(record, 'model'))
         rows.extend(['Serial: ' + field(record, 'serial'), 'FW: ' + field(record, 'firmware_rev')])
     return rows
+
+
+def flash_rows(node):
+    kind = node['kind']
+    record = node['observations']
+
+    def field(key):
+        return value(attribute(record, key))
+
+    def size(raw):
+        if not str(raw).isdecimal():
+            return None
+        byte_count = int(raw)
+        return f'{format_capacity(fact(byte_count))} ({byte_count:#x})'
+
+    if kind == 'flash':
+        if node.get('mtd_partition'):
+            fields = [('Size', size(field('size'))), ('Offset', size(field('offset')))]
+        else:
+            fields = [('Size', size(field('size'))), ('Eraseblock', size(field('erasesize'))),
+                      ('Minimum I/O', size(field('writesize')))]
+    elif kind == 'ubi_device':
+        fields = [('Eraseblock', size(field('eraseblock_size'))),
+                  ('E.Blocks good', field('total_eraseblocks')),
+                  ('E.Blocks available', field('avail_eraseblocks')),
+                  ('E.Blocks bad', field('bad_peb_count')),
+                  ('E.Blocks reserve', field('reserved_for_bad')),
+                  ('Read only', {'0': 'no', '1': 'yes'}.get(field('ro_mode')))]
+    else:
+        fields = []
+        reserved = value(attribute(record, 'reserved_ebs'), '')
+        usable_size = value(attribute(record, 'usable_eb_size'), '')
+        if reserved.isdecimal() and usable_size.isdecimal():
+            capacity = int(reserved) * int(usable_size)
+            fields.append(('Size', size(capacity)))
+        if field('type') == 'static':
+            fields.append(('Used', size(field('data_bytes'))))
+        if field('corrupted') == '1':
+            fields.append(('State', 'Corrupted'))
+        if field('upd_marker') == '1':
+            fields.append(('Update', 'Unfinished'))
+    return [label + ': ' + content for label, content in fields if content is not None]
 
 
 def node_title(node):
@@ -4609,9 +4683,22 @@ def device_type(node):
     if kind == 'scsi_device':
         transport = node.get('transport', 'SCSI')
         return ('USB storage' if transport == 'USB' else transport + ' device'), 'rectangle', '#7b4797'
-    if kind in ("nvme_namespace", "nvme_reference", "flash", "block_device", "virtio_block"):
+    if kind == 'flash':
+        medium = value(attribute(node.get('observations', {}), 'type'))
+        title = {'nor': 'NOR Flash', 'nand': 'NAND Flash', 'mlc-nand': 'MLC NAND Flash',
+                 'dataflash': 'DataFlash', 'ram': 'MTD RAM', 'rom': 'MTD ROM',
+                 'ubi': 'UBI-backed MTD'}.get(medium, 'Flash')
+        return ('MTD partition' if node.get('mtd_partition') else title), 'rectangle', '#7b4797'
+    if kind == 'ubi_volume':
+        volume_type = value(attribute(node.get('observations', {}), 'type'))
+        title = {'static': 'UBI static volume', 'dynamic': 'UBI dynamic volume'}.get(volume_type, 'UBI volume')
+        return title, 'rectangle', '#7b4797'
+    if kind in ("nvme_namespace", "nvme_reference", "mtd_block", "block_device", "virtio_block",
+                "ubi_device", "ubi_block"):
         return {"nvme_namespace": "NVMe namespace", "nvme_reference": "NVMe reference",
-                "flash": "Flash", "block_device": "Block device", "virtio_block": "VirtIO block"}[kind], "rectangle", "#7b4797"
+                "mtd_block": "MTD block", "block_device": "Block device", "virtio_block": "VirtIO block",
+                "ubi_device": "UBI device",
+                "ubi_block": "UBI block"}[kind], "rectangle", "#7b4797"
     return {"system": "System", "pci_root": "PCI Root", "pci_controller": "PCI host controller", "usb_controller": "USB controller", "usb_gadget": "USB gadget", "mmc_host": "SD/MMC host",
             "ata_port": "SATA port", "scsi_host": "SCSI host", "scsi_target": "SCSI target",
             "storage_controller": "Storage controller", 'sas_phy': 'SAS PHY', 'sas_port': 'SAS port',
@@ -5064,9 +5151,7 @@ def render_html(view):
             title_x = 14 + badge_width + 10
             title_width = w - title_x - (30 if can_collapse else 14)
             title_fit = (' textLength="' + str(title_width) + '" lengthAdjust="spacingAndGlyphs"') if len(title) * 6 > title_width else ''
-            disabled_output = (node['kind'] == 'display_output'
-                               and value(attribute(node['observations'], 'enabled')) == 'disabled')
-            struck_through = node.get('missing_extent') or node.get('unconnected') or disabled_output
+            struck_through = node.get('missing_extent') or node.get('unconnected')
             decoration = ' text-decoration="line-through"' if struck_through else ''
             out.append('<text x="' + str(title_x) + '" y="19" font-size="10" fill="#334155"' + title_fit + decoration + '>' + esc(title) + '</text>')
         for row in rows:
