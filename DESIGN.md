@@ -617,8 +617,9 @@ the property or probe output and its source or availability. Replay uses
 captured evidence. The type describes an on-device signature, including swap
 and storage member types. Mount state does not affect this lookup.
 
-Block devices retain their type titles. SD/MMC areas use a card outline;
-other storage boxes use simple rectangles.
+Label disks directly under a kernel `virtioN/block` directory
+`VirtIO block` and attach them to their nearest observed controller.
+SD/MMC areas use a card outline. Other storage boxes use simple rectangles.
 
 ### Partitions
 

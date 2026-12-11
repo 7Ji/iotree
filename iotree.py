@@ -3035,7 +3035,9 @@ def build_topology(capture):
         else:
             if parent == "system":
                 parent = controller(path)
-            node = add("block_device", name, path, parent, observations=record,
+            kind = ('virtio_block' if re.search(r'/virtio[0-9]+/block/[^/]+$', path)
+                    else 'block_device')
+            node = add(kind, name, path, parent, observations=record,
                        current_rate=unavailable(), max_rate=unavailable())
         paths[path] = node["id"]
         node["block_devices"].append(name)
@@ -4571,8 +4573,9 @@ def device_type(node):
     if kind == 'scsi_device':
         transport = node.get('transport', 'SCSI')
         return ('USB storage' if transport == 'USB' else transport + ' device'), 'rectangle', '#7b4797'
-    if kind in ("nvme_namespace", "nvme_reference", "flash", "block_device"):
-        return {"nvme_namespace": "NVMe namespace", 'nvme_reference': 'NVMe reference', "flash": "Flash", "block_device": "Block"}[kind], "rectangle", "#7b4797"
+    if kind in ("nvme_namespace", "nvme_reference", "flash", "block_device", "virtio_block"):
+        return {"nvme_namespace": "NVMe namespace", "nvme_reference": "NVMe reference",
+                "flash": "Flash", "block_device": "Block", "virtio_block": "VirtIO block"}[kind], "rectangle", "#7b4797"
     return {"system": "System", "pci_root": "PCI Root", "pci_controller": "PCI host controller", "usb_controller": "USB controller", "usb_gadget": "USB gadget", "mmc_host": "SD/MMC host",
             "ata_port": "SATA port", "scsi_host": "SCSI host", "scsi_target": "SCSI target",
             "storage_controller": "Storage controller", 'sas_phy': 'SAS PHY', 'sas_port': 'SAS port',

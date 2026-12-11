@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import iotree
-from tests.test_core import capture, pci
+from tests.test_core import capture, pci, record
 
 
 class CaptureTests(unittest.TestCase):
@@ -235,6 +235,19 @@ class CaptureTests(unittest.TestCase):
         collect.assert_called_once_with(None, None, None, target=None, devtmpfs='/device-nodes',
                                        netns=None, system_bus=None, udev=None)
         iotree.decode_capture(stdout)
+
+    def test_replay_labels_virtio_block_by_kernel_ancestry(self):
+        controller = pci()
+        path = controller['path']
+        disk = record('block', 'disk0', path + '/virtio2/block/disk0', size='8192')
+        other_disk = record('block', 'vda', path + '/block/vda', size='8192')
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / 'capture.json'
+            saved.write_text(json.dumps(capture([controller, disk, other_disk])))
+            code, html, stderr = self.invoke(['--replay', str(saved)])
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('<title>VirtIO block: disk0 ', html)
+        self.assertIn('<title>Block: vda ', html)
 
     def test_block_signature_from_selected_udev_root_survives_replay(self):
         with tempfile.TemporaryDirectory() as directory:
