@@ -875,7 +875,8 @@ class DeviceQueries:
             self.errors.append(result)
         return result
 
-    def open_device(self, name, expected):
+    def open_device(self, name, expected, device_type=stat.S_IFCHR,
+                    flags=os.O_RDONLY | os.O_NONBLOCK):
         dev = value(expected, '')
         if not re.fullmatch(r'\d+:\d+', dev):
             raise OSError(errno.ENOENT, 'Device number not exposed')
@@ -884,11 +885,11 @@ class DeviceQueries:
             path.relative_to(self.root)
         except ValueError:
             raise OSError(errno.EPERM, 'Device node escapes selected root', name)
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = os.open(path, flags | os.O_CLOEXEC)
         try:
             observed = os.fstat(fd)
             number = str(os.major(observed.st_rdev)) + ':' + str(os.minor(observed.st_rdev))
-            if not stat.S_ISCHR(observed.st_mode) or number != dev:
+            if stat.S_IFMT(observed.st_mode) != device_type or number != dev:
                 raise OSError(errno.ENODEV, 'Device number differs from sysfs')
         except BaseException:
             os.close(fd)
@@ -1520,6 +1521,46 @@ def lvm_rows(item):
     return rows
 
 
+def udev_fs_type(udev_root, dev):
+    relative = 'data/b' + dev
+    source = 'udev/' + relative
+    try:
+        with (udev_root / relative).open('rb') as database:
+            for line in database:
+                if line.startswith(b'E:ID_FS_TYPE='):
+                    raw = line[len(b'E:ID_FS_TYPE='):].rstrip(b'\n')
+                    if raw:
+                        return fact(raw.decode('ascii'), sources=[source])
+    except (OSError, UnicodeError) as exc:
+        return query_failure(exc, source)
+    return unavailable(sources=[source])
+
+
+def blkid_fs_type(blkid, queries, name, expected):
+    source = 'blkid/TYPE/' + name
+    if not blkid:
+        return unavailable(sources=[source])
+    try:
+        fd = queries.open_device(name, expected, stat.S_IFBLK, os.O_PATH | os.O_NOFOLLOW)
+        try:
+            # Keep the verified node pinned while blkid opens it for reading.
+            result = subprocess.run([blkid, '-p', '-s', 'TYPE', '-o', 'value', '/proc/self/fd/' + str(fd)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3,
+                                    pass_fds=(fd,), env=dict(os.environ, LC_ALL='C'))
+        finally:
+            os.close(fd)
+        if result.returncode == 0 and result.stdout:
+            return fact(result.stdout.decode('ascii'), sources=[source], encoding='utf-8',
+                        bytes_read=len(result.stdout))
+        if result.returncode == 8 or (result.returncode in (0, 2) and not result.stderr):
+            return unavailable('unknown', [source])
+        if b'Permission denied' in result.stderr or b'Operation not permitted' in result.stderr:
+            return unavailable('permission_denied', [source])
+        return unavailable('read_error', [source], exit_status=result.returncode)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return query_failure(exc, source)
+
+
 def dm_table(device_root, dev):
     source = 'dmsetup/table/' + dev
     if not shutil.which('dmsetup'):
@@ -1583,7 +1624,8 @@ def lvm_report(device_root):
         return query_failure(exc, source)
 
 
-def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, netns=None, system_bus=None):
+def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, netns=None, system_bus=None,
+            udev=None):
     if target is None:
         try:
             target = validate_target(platform.node())
@@ -1591,6 +1633,8 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
             target = 'localhost'
     validate_target(target)
     live_devices = root is None or devtmpfs is not None
+    blkid = shutil.which('blkid') if live_devices else None
+    udev_root = Path('/run/udev' if udev is None else udev)
     fs = Sysfs(discover_sysfs_mount() if root is None else root)
     os.listdir(fs.root / "devices")  # A missing/unusable root is a fatal input error.
     device_root = None
@@ -1703,8 +1747,13 @@ def collect(root=None, pci_ids=None, usb_ids=None, target=None, devtmpfs=None, n
                 for key in keys:
                     record['attributes'][key] = fs.read(alias + '/' + key)
                 dev = value(attribute(record, 'dev'), '')
-                if live_devices and 'dm' in block_entries and re.fullmatch(r'[0-9]+:[0-9]+', dev):
-                    record['attributes']['dm/table'] = dm_table(device_root, dev)
+                if live_devices and re.fullmatch(r'[0-9]+:[0-9]+', dev):
+                    attrs = record['attributes']
+                    attrs['udev/ID_FS_TYPE'] = udev_fs_type(udev_root, dev)
+                    if attrs['udev/ID_FS_TYPE']['status'] != 'known' and value(attrs['size']) != '0':
+                        attrs['blkid/TYPE'] = blkid_fs_type(blkid, device_queries, name.replace('!', '/'), attrs['dev'])
+                    if 'dm' in block_entries:
+                        attrs['dm/table'] = dm_table(device_root, dev)
                 sector = record['attributes']['queue/logical_block_size']
                 if sector['status'] == 'not_exposed' and value(attribute(record, 'partition')) is not None:
                     record['attributes']['parent/queue/logical_block_size'] = fs.read(path.rsplit('/', 1)[0] + '/queue/logical_block_size')
@@ -3503,14 +3552,12 @@ def place_partition_rows(node, positions, retained=None, collapsed=()):
     if node['id'] not in positions or (retained is None and node['id'] in collapsed):
         return []
     parent = positions[node['id']]
-    rows = node.get('partition_rows', [])
-    offset = parent['height'] - 4 - len(rows) * 26
+    rows = [row for row in node.get('partition_rows', []) if retained is None or row['id'] in retained]
+    offset = parent['height'] - 4 - len(rows) * PARTITION_PITCH
     placed = []
     for index, row in enumerate(rows):
-        if retained is not None and row['id'] not in retained:
-            continue
-        positions[row['id']] = dict(x=parent['x'] + 10, y=parent['y'] + offset + index * 26,
-                                    width=parent['width'] - 20, height=22)
+        positions[row['id']] = dict(x=parent['x'] + 10, y=parent['y'] + offset + index * PARTITION_PITCH,
+                                    width=parent['width'] - 20, height=PARTITION_HEIGHT)
         placed.append(row['id'])
     return placed
 
@@ -3670,7 +3717,7 @@ def omit_title_id(label, title):
     return label
 
 
-def format_capacity(capacity):
+def format_capacity(capacity, *, unit_separator=' '):
     if capacity['status'] != 'known':
         return STATUS_TEXT.get(capacity['status'], 'Unknown')
     size = capacity['value']
@@ -3678,7 +3725,7 @@ def format_capacity(capacity):
         if size < 1024 or unit == 'PiB':
             break
         size /= 1024
-    return f'{size:.2f} {unit}'
+    return f'{size:.2f}{unit_separator}{unit}'
 
 
 def identification_rows(node):
@@ -3824,29 +3871,39 @@ def logical_sector_size(record):
     return int(raw) if raw.isdecimal() and int(raw) > 0 else None
 
 
-def block_quantity(record, key):
+def block_quantity(record, key, *, compact=False):
     raw = value(attribute(record, key), '')
     if not raw.isdecimal():
         status = attribute(record, key)['status']
-        return STATUS_TEXT.get(status, 'Unknown'), 'Unknown'
+        display = STATUS_TEXT.get(status, 'Unknown')
+        return (display.replace(' ', '-') if compact else display), 'Unknown'
     size = int(raw) * 512  # The kernel ABI uses fixed 512-byte accounting units.
     sector = logical_sector_size(record)
     count = str(size // sector) if sector and size % sector == 0 else 'Unknown'
-    return format_capacity(fact(size)), count
+    return format_capacity(fact(size), unit_separator='' if compact else ' '), count
 
 
 def block_capacity_line(record):
-    size, count = block_quantity(record, 'size')
+    size, count = block_quantity(record, 'size', compact=True)
     sector = logical_sector_size(record)
-    return '/dev/' + record['name'] + ': ' + size + ' = ' + count + ' * ' + (str(sector) if sector else 'Unknown')
+    sector_text = str(sector) if sector else 'Unknown'
+    return f"/dev/{record['name']}: {size}={count}*{sector_text}" + block_fs_suffix(record)
+
+
+def block_fs_suffix(record):
+    for key in ('udev/ID_FS_TYPE', 'blkid/TYPE'):
+        signature = value(attribute(record, key), '')
+        if signature.lower() != 'unknown' and re.fullmatch(r'[A-Za-z0-9_+.-]+', signature):
+            return ':' + signature
+    return ''
 
 
 def partition_line(node):
     record = node['observations']
-    size, count = block_quantity(record, 'size')
-    offset, start = block_quantity(record, 'start')
+    size, count = block_quantity(record, 'size', compact=True)
+    offset, start = block_quantity(record, 'start', compact=True)
     suffix = node.get('partition_suffix', node['name'])
-    return suffix + ': ' + size + ' / ' + count + ' @ ' + offset + ' / ' + start
+    return f'{suffix}: {size}/{count}@{offset}/{start}' + block_fs_suffix(record)
 
 
 def lvm_capacity_rows(node):
@@ -3872,6 +3929,8 @@ def lvm_capacity_rows(node):
 
 
 DM_TABLE_CHAR_WIDTH = 6
+PARTITION_HEIGHT = 22
+PARTITION_PITCH = PARTITION_HEIGHT + 4
 LIST_PREFIX = '• '
 LIST_ROW_KINDS = {'dm-table', 'display-mode', 'bridge-vlan'}
 
@@ -3883,8 +3942,24 @@ def dm_table_lines(node):
     return [line for row in table.splitlines() for line in wrapper.wrap(row)]
 
 
+def partition_text_width(text):
+    # Approximate advances for the diagram's 10px proportional font.
+    width = 0
+    for char in text:
+        if char in ' .,:;!|ilI/frtj':
+            width += 3.5
+        elif char in '@%&MWmw' or not char.isascii():
+            width += 9.5
+        elif char.isdigit():
+            width += 6.4
+        else:
+            width += 5.8
+    return width
+
+
 def device_width(node):
-    widths = [math.ceil(len(row['text']) * 5.6 + (52 if row.get('has_dependents') else 32)) for row in node.get('partition_rows', [])]
+    widths = [math.ceil(partition_text_width(row['text']) + (52 if row.get('has_dependents') else 32))
+              for row in node.get('partition_rows', [])]
     widths.extend(math.ceil(len(block_capacity_line(r)) * 5.6 + 32)
                   for r in node.get('block_observations', []))
     widths.extend(math.ceil(len(row) * 5.6 + 32) for row in lvm_capacity_rows(node))
@@ -3905,7 +3980,8 @@ def device_content(node, show_list=True):
             rows.append({'kind': 'device-identification', 'text': 'Unknown', 'y': 38})
         return {'rows': rows, 'height': rows[-1]['y'] + 13}
     if node.get('embedded_in'):
-        return {'rows': [{'kind': 'partition-summary', 'text': partition_line(node), 'y': 15}], 'height': 22}
+        return {'rows': [{'kind': 'partition-summary', 'text': partition_line(node), 'y': 15}],
+                'height': PARTITION_HEIGHT}
     title = node.get('address', node['name'])
     parts = node['label'].split('  /dev/')
     summary = omit_title_id(parts[0], title)
@@ -3939,7 +4015,7 @@ def device_content(node, show_list=True):
             y += 14
     height = max(38, rows[-1]['y'] + 13 if rows else 38)
     if node.get('partition_rows'):
-        height += 8 + 26 * len(node['partition_rows'])
+        height += 8 + PARTITION_PITCH * len(node['partition_rows'])
     return {'rows': rows, 'height': height}
 
 
@@ -4690,12 +4766,12 @@ function visiblePartitionRows(node,retained,collapsed){
 function nodeHeight(id,retained,collapsed){
  const node=byId.get(id),rows=node.partition_rows||[];
  let height=(!retained&&collapsed.has(id)?data.collapsedListHeights[id]:undefined)??data.nodeHeights[id];
- if(rows.length){const count=visiblePartitionRows(node,retained,collapsed).length;height+=-8-rows.length*26+(count?8+count*26:0);}
+ if(rows.length){const count=visiblePartitionRows(node,retained,collapsed).length;height+=-8-rows.length*c.partitionPitch+(count?8+count*c.partitionPitch:0);}
  return height;
 }
 function placeEmbedded(node,positions,retained,collapsed){
  const p=positions.get(node.id),placed=[],rows=visiblePartitionRows(node,retained,collapsed);if(!p)return placed;
- const offset=p.height-4-rows.length*26;for(let i=0;i<rows.length;i++){const id=rows[i].id;positions.set(id,{x:p.x+10,y:p.y+offset+i*26,width:p.width-20,height:22});placed.push(id);}return placed;
+ const offset=p.height-4-rows.length*c.partitionPitch;for(let i=0;i<rows.length;i++){const id=rows[i].id;positions.set(id,{x:p.x+10,y:p.y+offset+i*c.partitionPitch,width:p.width-20,height:c.partitionHeight});placed.push(id);}return placed;
 }
 function relayout(){
  const query=document.getElementById('search').value.trim().toLowerCase();let retained=null;
@@ -4960,7 +5036,8 @@ def render_html(view):
                'hardwarePositions': {n['id']: positions[n['id']] for n in view['nodes'] if not n.get('software')}, 'diagnostics': diagnostics, 'diagnosticTargets': detail_targets,
                'constants': {'width': CARD_WIDTH, 'height': CARD_HEIGHT, 'gap': COLUMN_GAP,
                              'rowGap': ROW_GAP, 'margin': DIAGRAM_MARGIN, 'dependencyGap': DEPENDENCY_GAP,
-                             'pvClearance': PV_CLEARANCE}}
+                             'pvClearance': PV_CLEARANCE, 'partitionPitch': PARTITION_PITCH,
+                             'partitionHeight': PARTITION_HEIGHT}}
     serialized = json.dumps(payload, ensure_ascii=True).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
     out.append('<script id="diagram-data" type="application/json">' + serialized + '</script><script>' + JS + '</script></body></html>')
     return '\n'.join(out)
@@ -4971,6 +5048,7 @@ def main(argv=None):
     parser.add_argument("--replay", metavar="FILE", help="replay a saved capture instead of collecting live data")
     parser.add_argument("--sysfs", metavar="DIR", help="sysfs mount point (default: discover from mountinfo)")
     parser.add_argument("--devtmpfs", metavar="DIR", help="device-node mount point (default: discover from mountinfo)")
+    parser.add_argument("--udev", metavar="DIR", help="udev runtime directory (default: /run/udev)")
     parser.add_argument("--netns", metavar="DIR", help="named network namespace directory (default: /run/netns)")
     parser.add_argument("--system-bus", metavar="SOCKET", help="system D-Bus Unix socket path (default: DBUS_SYSTEM_BUS_ADDRESS, then /run/dbus/system_bus_socket)")
     parser.add_argument("--pci-ids", metavar="FILE", action="append",
@@ -4981,7 +5059,8 @@ def main(argv=None):
     parser.add_argument("--capture", action="store_true", help="output a raw JSON capture instead of HTML")
     parser.add_argument("--sanitize", action="store_true", help="replace device identifiers with generic values")
     args = parser.parse_args(argv)
-    if args.replay and any(v is not None for v in (args.sysfs, args.devtmpfs, args.netns, args.system_bus, args.pci_ids, args.usb_ids)):
+    if args.replay and any(v is not None for v in (args.sysfs, args.devtmpfs, args.udev, args.netns,
+                                                  args.system_bus, args.pci_ids, args.usb_ids)):
         parser.error("--replay cannot be combined with collection options")
     if not sys.platform.startswith("linux"):
         LOGGER.error("Linux is required")
@@ -4996,7 +5075,7 @@ def main(argv=None):
         else:
             capture = validate_capture(collect(args.sysfs, args.pci_ids, args.usb_ids,
                                                target=args.target, devtmpfs=args.devtmpfs,
-                                               netns=args.netns, system_bus=args.system_bus))
+                                               netns=args.netns, system_bus=args.system_bus, udev=args.udev))
         if args.sanitize:
             capture = sanitize_capture(capture)
         if not args.capture:

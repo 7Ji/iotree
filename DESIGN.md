@@ -28,8 +28,8 @@ collection. Missing or unusable explicit directories and required mounts are
 input errors. A synthetic collection has an explicit sysfs directory without
 an explicit devtmpfs directory; it does not access device nodes, LVM, netlink,
 Bluetooth, or other host sockets. Supplying both directories enables those
-queries for that collection context. Device nodes are still checked as
-character devices and their major/minor is checked against sysfs.
+queries for that collection context. Device-node queries check the node type
+and major/minor against sysfs.
 
 `--netns DIR` selects named network-namespace handles for names, defaulting to
 `/run/netns`. It does not enter a namespace or change the namespace used by a
@@ -43,6 +43,11 @@ Resolve the address only when a live Bluetooth query is needed. These options
 are also `collect()` keywords and have no effect on synthetic sysfs collection.
 An invalid or unusable supplied bus address remains an optional query failure;
 do not silently select another default bus.
+
+`--udev DIR` selects the udev runtime directory, defaulting to `/run/udev`.
+Its `data` subdirectory holds the block-device properties. The option is
+also a `collect()` keyword and has no effect on synthetic sysfs collection.
+A missing or unreadable database permits the block signature probe.
 
 ID database options accept one path per occurrence. Repeated occurrences keep
 their command-line order and replace the automatic candidate list. Automatic
@@ -374,8 +379,8 @@ a card. Header type and address share one compact row, with a maximum 180px
 type column and a 10px address gap. Long labels remain complete in tooltips.
 Apply the same duplicate-leading-ID filter to every node: if a body ID equals
 the complete header title, remove it and its separator. Keep distinct paths,
-capacities, names, and source fields on separate lines. Block names and sizes
-always use a gray `/dev/NAME: SIZE` line. Show USB VID:PID and serial, network
+capacities, names, and source fields on separate lines. Render block capacity
+lines in gray. Show USB VID:PID and serial, network
 MAC, ATA model/serial/firmware, and NVMe name/model/serial/firmware where known.
 Wrap the full body summary without a line limit or ellipsis; only compact
 identification footers may truncate display text, retaining full tooltips and
@@ -596,9 +601,22 @@ NVMe subsystem links only when exposed; do not probe hardware driver/IOMMU
 links on block records. Select type-specific metadata according to the exposed
 entries, omitting inapplicable fields without failed probes. Block size is a
 required fact; identity fields are optional. A standalone block alias uses the
-same capacity line as a transport-owned block device:
-`/dev/NAME: readable-size = logical-sector-count * logical-sector-size`.
-Use the observed logical sector size; unavailable values remain explicit.
+same capacity line as a transport-owned block device.
+`/dev/NAME: readable-size=logical-sector-count*logical-sector-size`.
+Use the observed logical sector size and show availability explicitly.
+Use a single space after the name's colon, join magnitudes to their units,
+and join words in an availability status with hyphens. Append `:TYPE` when
+the signature type is known. Apply this format to software block devices as
+well.
+
+For live block records, read the udev `ID_FS_TYPE` property from
+`data/bMAJOR:MINOR` under the selected udev directory. If the property is
+unavailable, optionally use a bounded, read-only `blkid -p` query for the
+`TYPE` tag on a verified block node inside the selected devtmpfs. Capture
+the property or probe output and its source or availability. Replay uses
+captured evidence. The type describes an on-device signature, including swap
+and storage member types. Mount state does not affect this lookup.
+
 Block devices retain their type titles. SD/MMC areas use a card outline;
 other storage boxes use simple rectangles.
 
@@ -615,14 +633,17 @@ by a software dependency or not. This includes NVMe namespaces and MMC user
 areas; MMC boot areas without a `partition` attribute are hardware areas.
 Show each partition beneath its owner, inside the same controller or card
 enclosure. A partition row is a compact clickable dotted row with
-`SUFFIX: readable-size / logical-sector-count @ readable-offset / start-sector`.
+`SUFFIX: readable-size/logical-sector-count@readable-offset/start-sector`.
 `SUFFIX` is the actual suffix after the parent block name, such as `p1` or `2`.
+Use the block capacity line's spacing and append `:TYPE` when the
+partition's signature type is known.
 Unavailable size, sector, or start facts remain explicit. Containment adds no
 external tree edge or graph column. Partitions precede software groups and do
 not merge their colors. Each row retains its identity, details, diagnostics,
 search behavior, and downstream provider attachments. Rows are single-line,
 square-cornered, and inset within the owning block box. The container fits its
-visible contents.
+visible contents. Size it using the partition text's proportional character
+widths, row insets, and any space needed for a collapse button.
 
 A partition's collapse button is compact. Collapsing keeps the partition row
 and hides its downstream consumers unless another expanded provider exposes a

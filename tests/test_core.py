@@ -86,7 +86,7 @@ class InterpretationTests(unittest.TestCase):
         svg = ET.fromstring(document[document.index('<svg id="diagram"'):document.index('</svg>') + 6])
         summary = next(e for e in svg.iter() if e.get('class') == 'block-summary')
         self.assertEqual(summary.get('fill'), '#475569')
-        self.assertIn('/dev/sda: 1.00 GiB', ''.join(summary.itertext()))
+        self.assertIn('/dev/sda: 1.00GiB', ''.join(summary.itertext()))
         self.assertNotIn('ATA TEST DISK', ''.join(summary.itertext()))
         self.assertNotIn('Size: 1.00 GiB', document)
 

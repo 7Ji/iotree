@@ -466,14 +466,14 @@ collapsed.clear();relayout();checkRoutes();
 
     def test_compact_partition_rows_use_real_suffix_and_logical_sector_size(self):
         disk = observed('block', 'sda', 'devices/controller/block/sda', size='32768',
-                        **{'queue/logical_block_size': '4096'})
+                        **{'queue/logical_block_size': '4096', 'udev/ID_FS_TYPE': 'bcache'})
         part = observed('block', 'sda2', disk['path'] + '/sda2', partition='2', start='2048', size='16384',
                         **{'queue/logical_block_size': '4096'})
         view = io.build_topology(capture([disk, part]))
         row = next(n for n in view['nodes'] if n['kind'] == 'partition')
         parent = next(n for n in view['nodes'] if n['id'] == row['embedded_in'])
-        self.assertEqual(io.partition_line(row), '2: 8.00 MiB / 2048 @ 1.00 MiB / 256')
-        self.assertEqual(io.block_capacity_line(disk), '/dev/sda: 16.00 MiB = 4096 * 4096')
+        self.assertEqual(io.partition_line(row), '2: 8.00MiB/2048@1.00MiB/256')
+        self.assertEqual(io.block_capacity_line(disk), '/dev/sda: 16.00MiB=4096*4096:bcache')
         positions = io.diagram_layout(view)
         a, b = positions[parent['id']], positions[row['id']]
         self.assertEqual(b['height'], 22)
@@ -779,7 +779,7 @@ click();assert.equal(nodeElements.get(consumer.id).style.display,'');
 collapsed.add(owner.id);relayout();assert.equal(nodeElements.get(row.id).style.display,'none');assert.equal(nodeElements.get(consumer.id).style.display,'none');
 assert.equal(nodeElements.get(direct.id).style.display,'none');
 const shortHeight=Number(nodeElements.get(owner.id).querySelector('.device-shape').attributes.height);
-assert.equal(shortHeight,data.nodeHeights[owner.id]-8-owner.partition_rows.length*26);
+assert.equal(shortHeight,data.nodeHeights[owner.id]-8-owner.partition_rows.length*data.constants.partitionPitch);
 assert.ok(shortHeight<expected[owner.id].height);
 const search=document.getElementById('search');search.value='md0';relayout();
 for(const n of [owner,row,consumer])assert.equal(nodeElements.get(n.id).style.display,'');

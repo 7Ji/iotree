@@ -232,8 +232,50 @@ class CaptureTests(unittest.TestCase):
         with patch.object(iotree, 'collect', return_value=capture()) as collect:
             code, stdout, stderr = self.invoke(['--capture', '--devtmpfs', '/device-nodes'])
         self.assertEqual(code, 0, stderr)
-        collect.assert_called_once_with(None, None, None, target=None, devtmpfs='/device-nodes', netns=None, system_bus=None)
+        collect.assert_called_once_with(None, None, None, target=None, devtmpfs='/device-nodes',
+                                       netns=None, system_bus=None, udev=None)
         iotree.decode_capture(stdout)
+
+    def test_block_signature_from_selected_udev_root_survives_replay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            disk = root / 'sys/devices/controller/block/disk0'
+            partition = disk / 'disk0p1'
+            partition.mkdir(parents=True)
+            index = root / 'sys/class/block'
+            index.mkdir(parents=True)
+            for node, attributes in (
+                    (disk, {'size': '8192', 'ro': '0', 'dev': '8:0', 'queue/logical_block_size': '512'}),
+                    (partition, {'size': '4096', 'ro': '0', 'dev': '8:1', 'partition': '1', 'start': '2048'})):
+                (index / node.name).symlink_to(node)
+                for name, content in attributes.items():
+                    field = node / name
+                    field.parent.mkdir(parents=True, exist_ok=True)
+                    field.write_text(content)
+            (root / 'nodes').mkdir()
+            database = root / 'udev-runtime/data'
+            database.mkdir(parents=True)
+            (database / 'b8:0').write_text('E:ID_PART_TABLE_TYPE=gpt\n')
+            (database / 'b8:1').write_text('E:ID_FS_TYPE=ext4\nE:ID_FS_UUID=ignored\n')
+
+            with patch.object(iotree, 'route_links', return_value=[]), \
+                    patch.object(iotree, 'lvm_report', return_value=iotree.unavailable()):
+                code, stdout, stderr = self.invoke([
+                    '--capture', '--sysfs', str(root / 'sys'), '--devtmpfs', str(root / 'nodes'),
+                    '--udev', str(database.parent)])
+            self.assertEqual(code, 0, stderr)
+            records = {r['name']: r for r in json.loads(stdout)['facts']['records']}
+            self.assertEqual(records['disk0p1']['attributes']['udev/ID_FS_TYPE']['value'], 'ext4')
+            self.assertNotIn('ignored', stdout)
+            saved = root / 'capture.json'
+            saved.write_text(stdout)
+            (database / 'b8:1').write_text('E:ID_FS_TYPE=xfs\n')
+            code, html, stderr = self.invoke(['--replay', str(saved)])
+            self.assertEqual(code, 0, stderr)
+            partition_line = 'p1: 2.00MiB/4096@1.00MiB/2048:ext4'
+            disk_line = '/dev/disk0: 4.00MiB=8192*512'
+            self.assertIn(f'>{partition_line}</title>{partition_line}</text>', html)
+            self.assertIn(f'>{disk_line}</title>{disk_line}</text>', html)
 
     def test_namespace_and_bus_options_reach_collection(self):
         with patch.object(iotree, 'collect', return_value=capture()) as collect:
@@ -241,7 +283,7 @@ class CaptureTests(unittest.TestCase):
                 '--capture', '--netns', '/named-namespaces', '--system-bus', '/bus/system'])
         self.assertEqual(code, 0, stderr)
         collect.assert_called_once_with(None, None, None, target=None, devtmpfs=None,
-                                       netns='/named-namespaces', system_bus='/bus/system')
+                                       netns='/named-namespaces', system_bus='/bus/system', udev=None)
         iotree.decode_capture(stdout)
 
     def test_repeated_id_options_preserve_order_and_take_one_path(self):
@@ -253,7 +295,8 @@ class CaptureTests(unittest.TestCase):
                 '--capture'])
         self.assertEqual(code, 0, stderr)
         collect.assert_called_once_with(
-            None, ['pci-first', 'pci-second'], ['usb-first', 'usb-second'], target=None, devtmpfs=None, netns=None, system_bus=None)
+            None, ['pci-first', 'pci-second'], ['usb-first', 'usb-second'],
+            target=None, devtmpfs=None, netns=None, system_bus=None, udev=None)
         for option in ('--pci-ids', '--usb-ids'):
             with self.subTest(option=option), patch.object(iotree, 'collect') as collect:
                 with self.assertRaises(SystemExit) as raised:
@@ -331,7 +374,8 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(stdout), data)
         self.assertIn(iotree.ROOTLESS_WARNING, stderr)
-        collect.assert_called_once_with(None, None, None, target='rootless-host', devtmpfs=None, netns=None, system_bus=None)
+        collect.assert_called_once_with(None, None, None, target='rootless-host', devtmpfs=None,
+                                       netns=None, system_bus=None, udev=None)
 
     def test_executable_logs_to_stderr_and_keeps_stdout_valid_json(self):
         data = capture([pci()])
